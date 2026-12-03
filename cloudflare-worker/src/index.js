@@ -947,7 +947,7 @@ async function queryUploadPart(env, sourceGroup, mediaKind, partIndex) {
 
 async function insertUploadMapping(env, row) {
   const key = serverKey(env);
-  const base = envString(env, "SUPABASE_URL").replace(/\\/+$/, "");
+  const base = envString(env, "SUPABASE_URL").replace(/\/+$/, "");
   const response = await fetch(base + "/rest/v1/streaming_media_sources", {
     method: "POST",
     headers: {
@@ -1018,8 +1018,8 @@ async function handleMediaUpload(request, env) {
   const contentIdRaw = Number(form.get("content_id"));
   const contentId = Number.isSafeInteger(contentIdRaw) && contentIdRaw > 0 ? contentIdRaw : null;
   const requestedOriginalId = Number(form.get("original_telegram_message_id")) || 0;
-  const fileName = String(form.get("file_name") || file?.name || "media.bin").replace(/[\\r\\n\\0-\\x1f\\x7f]/g, "").slice(0, 180);
-  const mimeType = String(form.get("mime_type") || file?.type || "application/octet-stream").replace(/[\\r\\n]/g, "").slice(0, 120);
+  const fileName = String(form.get("file_name") || file?.name || "media.bin").replace(/[\r\n\0-\x1f\x7f]/g, "").slice(0, 180);
+  const mimeType = String(form.get("mime_type") || file?.type || "application/octet-stream").replace(/[\r\n]/g, "").slice(0, 120);
 
   if (!["audio", "video"].includes(mediaKind) || contentKind !== mediaKind) {
     return jsonResponse({ error: "UNSUPPORTED_MEDIA_KIND" }, 400, origin, env);
