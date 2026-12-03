@@ -217,3 +217,26 @@ A passing Worker build/test does not by itself prove live production media readi
 ## Rollback
 
 Rollback remains possible because the original Node/MTProto source is retained at repository root, but the intended production streaming runtime is now the Cloudflare Worker.
+
+
+## HJ GROUPS resumable Telegram media upload
+
+The Worker exposes an admin-only `POST /admin/media/upload` route for browser uploads from HJ-GROUPS-WEB.
+
+- Uploads are split into at most 20 parts, each no larger than 19 MiB.
+- The Worker verifies the Supabase admin session, sends each part to the configured Telegram storage chat with the existing Bot API token, checks Telegram's returned size and unique file ID, computes SHA-256, then writes the mapping to HJ Web `public.streaming_media_sources`.
+- The first uploaded part establishes the original Telegram message ID. Later parts must use the same upload group and part count.
+- Retries reuse an existing verified `source_group/media_kind/part_index` mapping. The HJ Web migration that adds the SHA-256 column and unique partial index must be applied before enabling this route.
+- Playback checks `streaming_media_sources` first, validates all parts and SHA-256 metadata, then falls back to the existing `telegram_media_index` / `episode_chunks` path for legacy media.
+- No HJ-GROUPS-OF-FILES runtime call is made. The Files repository remains a separate, manually triggered maintenance workflow.
+- `/telegram/status` reports `uploadConfigured` and `uploadMissing`. Upload remains disabled until `STORAGE_CHAT_ID` is configured.
+
+Required public Worker variables are defined in `wrangler.jsonc`: `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `HJ_WEB_BASE_URL`, and `CORS_ALLOWED_ORIGINS`. Keep `TELEGRAM_BOT_TOKEN`, `SUPABASE_SERVICE_ROLE_KEY`, and `MEDIA_TICKET_SECRET` as Cloudflare Worker secrets. Never commit their values.
+
+## R2 lifecycle reference
+
+`r2-lifecycle.json` is a review reference only. The Worker deployment workflow never applies it. Current intended temporary prefixes are `streaming-cache/` (2 days), `tts/` (7 days), and `tts-usage/` (2 days), with legacy `media/` cache objects expiring after 10 minutes and abandoned multipart uploads after 7 days. R2 deletion is eventual; do not assume objects disappear exactly at the expiry timestamp.
+
+## Production deployment gate
+
+The Worker workflow runs verification and Wrangler dry-run only when manually dispatched with `deploy=false`. A Production deployment requires a separate manual dispatch with `deploy=true` after the owner has reviewed the current PR and confirmed all secrets/bindings. It does not deploy on push and does not modify R2 lifecycle rules.
