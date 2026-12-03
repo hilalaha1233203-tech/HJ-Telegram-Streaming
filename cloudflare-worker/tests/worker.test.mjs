@@ -50,9 +50,19 @@ test("admin Telegram upload stores only verified Bot API file metadata", async (
       return jsonResponse(rows, 201);
     }
     if (url.pathname === "/rest/v1/streaming_media_sources") {
+      const originalId = url.searchParams.get("original_telegram_message_id")?.replace(/^eq\./, "");
+      if (originalId) {
+        const mediaKind = url.searchParams.get("media_kind")?.replace(/^eq\./, "");
+        return jsonResponse(inserted.filter((row) =>
+          row.original_telegram_message_id === Number(originalId) && row.media_kind === mediaKind
+        ));
+      }
       const group = url.searchParams.get("source_group")?.replace(/^eq\./, "");
       const part = Number(url.searchParams.get("part_index")?.replace(/^eq\./, ""));
       return jsonResponse(inserted.filter((row) => row.source_group === group && row.part_index === part));
+    }
+    if (url.pathname === "/rest/v1/episodes") {
+      return jsonResponse([{ id: 77, story_id: 7, access_type: "free", available: true, number: 1 }]);
     }
     if (url.hostname === "api.telegram.org" && url.pathname.endsWith("/sendDocument")) {
       telegramCalls += 1;
@@ -123,6 +133,15 @@ test("admin Telegram upload stores only verified Bot API file metadata", async (
     assert.equal(retryPayload.reused, true);
     assert.equal(telegramCalls, 1);
     assert.equal(inserted.length, 1);
+
+    const head = await worker.fetch(new Request("https://worker.test/audio/message/501", {
+      method: "HEAD",
+      headers: { Range: "bytes=0-1" },
+    }), baseEnv(), {});
+    assert.equal(head.status, 206);
+    assert.equal(head.headers.get("Content-Range"), "bytes 0-1/3");
+    assert.equal(head.headers.get("Content-Length"), "2");
+    assert.equal(head.headers.get("Content-Type"), "audio/mpeg");
   } finally {
     globalThis.fetch = originalFetch;
   }
