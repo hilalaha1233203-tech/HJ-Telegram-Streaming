@@ -50,8 +50,8 @@ test("admin Telegram upload stores only verified Bot API file metadata", async (
       return jsonResponse(rows, 201);
     }
     if (url.pathname === "/rest/v1/streaming_media_sources") {
-      const group = url.searchParams.get("source_group")?.replace(/^eq\\./, "");
-      const part = Number(url.searchParams.get("part_index")?.replace(/^eq\\./, ""));
+      const group = url.searchParams.get("source_group")?.replace(/^eq\./, "");
+      const part = Number(url.searchParams.get("part_index")?.replace(/^eq\./, ""));
       return jsonResponse(inserted.filter((row) => row.source_group === group && row.part_index === part));
     }
     if (url.hostname === "api.telegram.org" && url.pathname.endsWith("/sendDocument")) {
@@ -152,7 +152,7 @@ test("media ticket contains a signed token rather than a pending Promise", async
     assert.equal(response.status, 200);
     const token = new URL(payload.url).searchParams.get("ticket");
     assert.ok(token);
-    assert.match(token, /^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$/);
+    assert.match(token, /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/);
     assert.ok(!payload.url.includes("[object Promise]"));
   } finally {
     globalThis.fetch = originalFetch;
