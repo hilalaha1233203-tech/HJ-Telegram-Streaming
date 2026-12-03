@@ -177,7 +177,8 @@ async function getStreamingMediaSources(env, kind, messageId, contentId) {
     rows = await supabaseJson(
       env,
       "/rest/v1/streaming_media_sources?" + params.toString(),
-      serviceKey
+      serviceKey,
+      "Bearer " + serviceKey
     );
   } catch (error) {
     const status = Number(error?.statusCode || 0);
@@ -2833,7 +2834,8 @@ async function queryStreamingUploadPart(env, sourceGroup, mediaKind, partIndex) 
   const rows = await supabaseJson(
     env,
     "/rest/v1/streaming_media_sources?" + params.toString(),
-    envString(env, "SUPABASE_SERVICE_ROLE_KEY")
+    envString(env, "SUPABASE_SERVICE_ROLE_KEY"),
+    "Bearer " + envString(env, "SUPABASE_SERVICE_ROLE_KEY")
   );
   return Array.isArray(rows) ? rows[0] || null : null;
 }
