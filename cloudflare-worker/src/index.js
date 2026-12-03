@@ -2810,6 +2810,224 @@ function listenerResponse(
   );
 }
 
+
+const TELEGRAM_UPLOAD_PART_LIMIT = TELEGRAM_CHUNK_LIMIT_BYTES;
+const TELEGRAM_UPLOAD_MAX_PARTS = MAX_CHUNKS_PER_REQUEST;
+
+async function queryStreamingUploadPart(env, sourceGroup, mediaKind, partIndex) {
+  const params = new URLSearchParams({
+    select: "original_telegram_message_id,source_telegram_message_id,source_group,part_index,part_count,file_name,mime_type,file_size,assembled_file_size,sha256,file_id,file_unique_id,updated_at",
+    source_group: "eq." + sourceGroup,
+    media_kind: "eq." + mediaKind,
+    part_index: "eq." + String(partIndex),
+    limit: "1",
+  });
+  const rows = await supabaseJson(
+    env,
+    "/rest/v1/streaming_media_sources?" + params.toString(),
+    envString(env, "SUPABASE_SERVICE_ROLE_KEY")
+  );
+  return Array.isArray(rows) ? rows[0] || null : null;
+}
+
+async function insertStreamingUploadMapping(env, row) {
+  const key = envString(env, "SUPABASE_SERVICE_ROLE_KEY");
+  required(env, ["SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY"]);
+  const base = envString(env, "SUPABASE_URL").replace(/\/+$/, "");
+  const response = await fetch(base + "/rest/v1/streaming_media_sources", {
+    method: "POST",
+    headers: {
+      apikey: key,
+      Authorization: "Bearer " + key,
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      Prefer: "return=representation",
+    },
+    body: JSON.stringify([row]),
+  });
+  let payload = null;
+  try { payload = await response.json(); } catch {}
+  if (!response.ok) {
+    throw Object.assign(
+      new Error("Verified Telegram media mapping write failed with HTTP " + response.status),
+      { statusCode: response.status }
+    );
+  }
+  return Array.isArray(payload) ? payload[0] || row : row;
+}
+
+async function sendTelegramDocument(env, file, fileName, mimeType, caption) {
+  required(env, ["TELEGRAM_BOT_TOKEN", "STORAGE_CHAT_ID"]);
+  const token = envString(env, "TELEGRAM_BOT_TOKEN");
+  const form = new FormData();
+  form.set("chat_id", envString(env, "STORAGE_CHAT_ID"));
+  form.set("caption", caption);
+  form.set("document", new File([file], fileName, { type: mimeType }), fileName);
+  const response = await fetch("https://api.telegram.org/bot" + token + "/sendDocument", {
+    method: "POST",
+    body: form,
+  });
+  let payload = null;
+  try { payload = await response.json(); } catch {}
+  if (!response.ok || !payload?.ok || !payload?.result?.message_id || !payload?.result?.document?.file_id) {
+    throw new Error("Telegram Bot API could not store this media part.");
+  }
+  const message = payload.result;
+  const document = message.document;
+  if (Number(document.file_size || file.size) !== Number(file.size)) {
+    throw new Error("Telegram confirmed a different upload size; mapping was not written.");
+  }
+  return { message, document };
+}
+
+async function handleMediaUpload(request, env) {
+  const origin = request.headers.get("origin") || "";
+  const authHeader = request.headers.get("authorization") || "";
+  const user = await getSupabaseUser(env, authHeader);
+  if (user?.app_metadata?.role !== "admin") {
+    return jsonResponse({ error: authHeader ? "FORBIDDEN" : "UNAUTHORIZED" }, authHeader ? 403 : 401, origin, env);
+  }
+
+  let form;
+  try {
+    form = await request.formData();
+  } catch {
+    return jsonResponse({ error: "INVALID_MULTIPART_UPLOAD" }, 400, origin, env);
+  }
+
+  const mediaKind = String(form.get("media_kind") || "").trim().toLowerCase();
+  const contentKind = String(form.get("content_kind") || "").trim().toLowerCase();
+  const sourceGroup = String(form.get("source_group") || "").trim();
+  const file = form.get("file");
+  const partIndex = Number(form.get("part_index"));
+  const partCount = Number(form.get("part_count"));
+  const assembledSize = Number(form.get("assembled_file_size"));
+  const contentIdRaw = Number(form.get("content_id"));
+  const contentId = Number.isSafeInteger(contentIdRaw) && contentIdRaw > 0 ? contentIdRaw : null;
+  const requestedOriginalId = Number(form.get("original_telegram_message_id")) || 0;
+  const fileName = String(form.get("file_name") || file?.name || "media.bin")
+    .replace(/[\r\n\0-\x1f\x7f]/g, "").slice(0, 180);
+  const mimeType = String(form.get("mime_type") || file?.type || "application/octet-stream")
+    .replace(/[\r\n]/g, "").slice(0, 120);
+
+  if (!["audio", "video"].includes(mediaKind) || contentKind !== mediaKind) {
+    return jsonResponse({ error: "UNSUPPORTED_MEDIA_KIND" }, 400, origin, env);
+  }
+  if (!(file instanceof File) || file.size < 1 || file.size > TELEGRAM_UPLOAD_PART_LIMIT) {
+    return jsonResponse({ error: "MEDIA_PART_SIZE_INVALID", maxPartBytes: TELEGRAM_UPLOAD_PART_LIMIT }, 413, origin, env);
+  }
+  const extension = fileName.split(".").pop().toLowerCase();
+  const allowedExtensions = mediaKind === "audio"
+    ? new Set(["mp3", "m4a", "wav", "aac", "ogg", "flac"])
+    : new Set(["mp4", "webm", "mov", "m4v"]);
+  if (!allowedExtensions.has(extension)) {
+    return jsonResponse({ error: "UNSUPPORTED_MEDIA_FILE_TYPE" }, 415, origin, env);
+  }
+  const expectedMimePrefix = mediaKind + "/";
+  if (mimeType !== "application/octet-stream" && !mimeType.toLowerCase().startsWith(expectedMimePrefix)) {
+    return jsonResponse({ error: "MEDIA_MIME_TYPE_MISMATCH" }, 415, origin, env);
+  }
+  if (!/^[A-Za-z0-9_-]{8,80}$/.test(sourceGroup)) {
+    return jsonResponse({ error: "INVALID_UPLOAD_GROUP" }, 400, origin, env);
+  }
+  if (
+    !Number.isSafeInteger(partIndex) || partIndex < 0 ||
+    !Number.isSafeInteger(partCount) || partCount < 1 || partCount > TELEGRAM_UPLOAD_MAX_PARTS ||
+    partIndex >= partCount ||
+    !Number.isSafeInteger(assembledSize) || assembledSize < 1 ||
+    Math.ceil(assembledSize / TELEGRAM_UPLOAD_PART_LIMIT) !== partCount
+  ) {
+    return jsonResponse({ error: "INVALID_MEDIA_PART_PLAN" }, 400, origin, env);
+  }
+  const expectedPartSize = Math.min(TELEGRAM_UPLOAD_PART_LIMIT, assembledSize - partIndex * TELEGRAM_UPLOAD_PART_LIMIT);
+  if (file.size !== expectedPartSize) {
+    return jsonResponse({ error: "MEDIA_PART_LENGTH_MISMATCH", expectedBytes: expectedPartSize }, 400, origin, env);
+  }
+
+  try {
+    const existing = await queryStreamingUploadPart(env, sourceGroup, mediaKind, partIndex);
+    if (existing) {
+      const originalId = Number(existing.original_telegram_message_id);
+      const mediaUrl = new URL("/" + mediaKind + "/message/" + originalId, request.url).toString();
+      return jsonResponse({
+        ok: true,
+        telegramMessageId: originalId,
+        sourceMessageId: Number(existing.source_telegram_message_id),
+        partIndex,
+        partCount,
+        fileName: existing.file_name || fileName,
+        mimeType: existing.mime_type || mimeType,
+        size: Number(existing.assembled_file_size || assembledSize),
+        url: mediaUrl,
+        reused: true,
+      }, 200, origin, env);
+    }
+
+    let originalId = requestedOriginalId;
+    if (partIndex === 0 && originalId) {
+      const first = await queryStreamingUploadPart(env, sourceGroup, mediaKind, 0);
+      if (!first || Number(first.original_telegram_message_id) !== originalId) {
+        return jsonResponse({ error: "UPLOAD_GROUP_FIRST_PART_MISMATCH" }, 409, origin, env);
+      }
+    }
+    if (partIndex > 0) {
+      const first = await queryStreamingUploadPart(env, sourceGroup, mediaKind, 0);
+      if (!first || Number(first.part_count) !== partCount) {
+        return jsonResponse({ error: "UPLOAD_FIRST_PART_REQUIRED" }, 409, origin, env);
+      }
+      if (!originalId) originalId = Number(first.original_telegram_message_id);
+      if (Number(first.original_telegram_message_id) !== originalId) {
+        return jsonResponse({ error: "UPLOAD_GROUP_MESSAGE_MISMATCH" }, 409, origin, env);
+      }
+    }
+
+    const sha256 = await sha256Hex(new Uint8Array(await file.arrayBuffer()));
+    const caption = "HJ GROUPS " + sourceGroup + " part " + String(partIndex + 1) + "/" + String(partCount);
+    const uploaded = await sendTelegramDocument(env, file, fileName, mimeType, caption);
+    const sourceMessageId = Number(uploaded.message.message_id);
+    if (!originalId) originalId = sourceMessageId;
+
+    const row = {
+      content_kind: contentKind,
+      content_id: contentId,
+      source_group: sourceGroup,
+      part_index: partIndex,
+      part_count: partCount,
+      source_telegram_message_id: sourceMessageId,
+      media_kind: mediaKind,
+      file_id: String(uploaded.document.file_id),
+      file_unique_id: String(uploaded.document.file_unique_id || ""),
+      file_name: fileName,
+      mime_type: mimeType,
+      file_size: Number(uploaded.document.file_size || file.size),
+      original_telegram_message_id: originalId,
+      assembled_file_size: partIndex === 0 ? assembledSize : null,
+      sha256,
+    };
+    await insertStreamingUploadMapping(env, row);
+
+    const mediaUrl = new URL("/" + mediaKind + "/message/" + originalId, request.url).toString();
+    return jsonResponse({
+      ok: true,
+      telegramMessageId: originalId,
+      sourceMessageId,
+      partIndex,
+      partCount,
+      fileName,
+      mimeType,
+      size: assembledSize,
+      url: mediaUrl,
+      reused: false,
+    }, 201, origin, env);
+  } catch {
+    logEvent("media_upload_failed", { mediaKind, partIndex, partCount, code: "MEDIA_UPLOAD_FAILED" });
+    return jsonResponse({
+      error: "MEDIA_UPLOAD_FAILED",
+      detail: "Telegram upload or verified mapping failed. Retry this part with the same upload ID.",
+    }, 503, origin, env);
+  }
+}
+
 async function handleTelegramMessages(
   request,
   env
@@ -3023,13 +3241,15 @@ async function handleTelegramStatus(
   const uniqueMissing = [
     ...new Set(missing),
   ];
-
-  const configured =
-    uniqueMissing.length === 0;
+  const uploadMissing = ["STORAGE_CHAT_ID"].filter((key) => !envString(env, key));
+  const configured = uniqueMissing.length === 0;
+  const uploadConfigured = configured && uploadMissing.length === 0;
 
   return jsonResponse(
     {
       ok: configured,
+      uploadConfigured,
+      uploadMissing,
       telegramConfigured:
         Boolean(
           envString(
@@ -3099,6 +3319,10 @@ export default {
             .filter(Boolean)
             .pop() || "unknown"
         );
+      }
+
+      if (method === "POST" && url.pathname === "/admin/media/upload") {
+        return handleMediaUpload(request, env);
       }
 
       if (
