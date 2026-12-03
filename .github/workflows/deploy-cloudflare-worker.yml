@@ -1,26 +1,28 @@
-name: Deploy HJ Telegram Cloudflare Worker
+name: Verify and manually deploy HJ Telegram Cloudflare Worker
 
 on:
-  push:
-    branches:
-      - main
+  pull_request:
     paths:
       - "cloudflare-worker/**"
       - ".github/workflows/deploy-cloudflare-worker.yml"
   workflow_dispatch:
+    inputs:
+      deploy:
+        description: "Deploy this reviewed Worker version to Production (requires separate owner approval)"
+        required: true
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
-  deploy:
+  verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: cloudflare-worker
-    env:
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ACCOUNT_ID: "ec2a5b66d2fd2cd79359c5d928316739"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -39,16 +41,40 @@ jobs:
       - name: Dry run
         run: npx wrangler@4.146.0 deploy --dry-run --outdir .wrangler-dry-run
 
-      - name: Deploy when Cloudflare token is configured
+  deploy:
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy == true
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: cloudflare-worker
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: "ec2a5b66d2fd2cd79359c5d928316739"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install
+        run: npm install --no-package-lock
+
+      - name: Require Cloudflare credentials
         shell: bash
         run: |
           set -euo pipefail
           if [[ -z "${CLOUDFLARE_API_TOKEN:-}" ]]; then
-            echo "::notice::CLOUDFLARE_API_TOKEN is not configured; deployment intentionally skipped."
-            exit 0
+            echo "::error::CLOUDFLARE_API_TOKEN is not configured."
+            exit 1
           fi
-          npx wrangler@4.146.0 deploy
 
-      - name: Apply temporary R2 media lifecycle
-        if: env.CLOUDFLARE_API_TOKEN != ''
-        run: npx wrangler@4.146.0 r2 bucket lifecycle set hj-groups-media --file r2-lifecycle.json
+      - name: Deploy reviewed Worker
+        run: npx wrangler@4.146.0 deploy
+
+# R2 lifecycle changes are intentionally not automatic. Apply the reviewed
+# r2-lifecycle.json only after a separate exact owner approval.
