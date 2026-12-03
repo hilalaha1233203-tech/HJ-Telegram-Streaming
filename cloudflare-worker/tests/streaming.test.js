@@ -112,8 +112,10 @@ const CHUNKS = {
 const state = {
   media: new Map(),
   chunks: new Map(),
+  streamingSources: [],
   fileMap: new Map(),
-  calls: { getFile: 0, file: 0 },
+  nextMessageId: 9001,
+  calls: { getFile: 0, file: 0, sendDocument: 0 },
 };
 
 function cloneBaseMedia() {
@@ -155,8 +157,10 @@ async function makeChunkRows(episodeId) {
 function resetState() {
   state.media = cloneBaseMedia();
   state.chunks = new Map();
+  state.streamingSources = [];
   state.fileMap = new Map();
-  state.calls = { getFile: 0, file: 0 };
+  state.nextMessageId = 9001;
+  state.calls = { getFile: 0, file: 0, sendDocument: 0 };
 
   for (const item of state.media.values()) {
     state.fileMap.set(item.index.file_id, {
@@ -212,6 +216,23 @@ async function fakeFetch(input, options = {}) {
       const rows = state.chunks.get(episodeId) || [];
       return json(rows);
     }
+    if (path === "/rest/v1/streaming_media_sources") {
+      if (String(options.method || "GET").toUpperCase() === "POST") {
+        const rows = JSON.parse(String(options.body || "[]"));
+        state.streamingSources.push(...rows);
+        return json(rows, 201);
+      }
+      const group = String(url.searchParams.get("source_group") || "").replace(/^eq\./, "");
+      const rawPart = url.searchParams.get("part_index");
+      const originalId = String(url.searchParams.get("original_telegram_message_id") || "").replace(/^eq\./, "");
+      const kind = String(url.searchParams.get("media_kind") || "").replace(/^eq\./, "");
+      let rows = state.streamingSources.filter((row) => row.media_kind === kind);
+      if (group) rows = rows.filter((row) => row.source_group === group);
+      if (rawPart != null) rows = rows.filter((row) => Number(row.part_index) === Number(rawPart.replace(/^eq\./, "")));
+      if (originalId) rows = rows.filter((row) => Number(row.original_telegram_message_id) === Number(originalId));
+      rows.sort((a, b) => Number(a.part_index) - Number(b.part_index));
+      return json(rows);
+    }
 
     if (path === "/rest/v1/telegram_media_index") {
       const rawId =
@@ -252,6 +273,29 @@ async function fakeFetch(input, options = {}) {
   }
 
   if (url.origin === "https://api.telegram.org") {
+    if (path.includes("/sendDocument")) {
+      state.calls.sendDocument += 1;
+      const file = options.body?.get?.("document");
+      if (!file) return json({ ok: false, description: "missing document" }, 400);
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const messageId = state.nextMessageId++;
+      const fileId = "uploaded-file-" + messageId;
+      const fileUniqueId = "uploaded-unique-" + messageId;
+      state.fileMap.set(fileId, { size: bytes.byteLength, body: bytes, path: "uploaded/" + fileId });
+      return json({
+        ok: true,
+        result: {
+          message_id: messageId,
+          document: {
+            file_id: fileId,
+            file_unique_id: fileUniqueId,
+            file_size: bytes.byteLength,
+            file_name: file.name,
+            mime_type: file.type,
+          },
+        },
+      });
+    }
     if (path.includes("/getFile")) {
       state.calls.getFile += 1;
       let bodyText = "";
