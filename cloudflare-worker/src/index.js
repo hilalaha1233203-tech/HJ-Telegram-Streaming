@@ -2882,6 +2882,9 @@ async function sendTelegramDocument(env, file, fileName, mimeType, caption) {
   }
   const message = payload.result;
   const document = message.document;
+  if (!document.file_unique_id) {
+    throw new Error("Telegram did not return a verified file_unique_id.");
+  }
   if (Number(document.file_size || file.size) !== Number(file.size)) {
     throw new Error("Telegram confirmed a different upload size; mapping was not written.");
   }
