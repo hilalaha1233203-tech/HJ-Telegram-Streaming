@@ -17,6 +17,50 @@ const baseEnv = () => ({
   HJ_WEB_BASE_URL: "https://hj-groups-web.pages.dev",
 });
 
+test("upload readiness remains false until STORAGE_CHAT_ID is configured", async () => {
+  const env = baseEnv();
+  delete env.STORAGE_CHAT_ID;
+  const response = await worker.fetch(new Request("https://worker.test/telegram/status"), env, {});
+  const payload = await response.json();
+  assert.equal(payload.ok, true);
+  assert.equal(payload.uploadConfigured, false);
+  assert.deepEqual(payload.uploadMissing, ["STORAGE_CHAT_ID"]);
+});
+
+test("authenticated non-admin users cannot upload Telegram media", async () => {
+  const originalFetch = globalThis.fetch;
+  let telegramCalls = 0;
+  globalThis.fetch = async (input) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/auth/v1/user") {
+      return jsonResponse({ id: "ordinary-user-1", app_metadata: {} });
+    }
+    if (url.hostname === "api.telegram.org") telegramCalls += 1;
+    throw new Error("Unexpected request");
+  };
+  try {
+    const form = new FormData();
+    form.set("file", new File([new Uint8Array([1, 2, 3])], "episode.mp3", { type: "audio/mpeg" }));
+    form.set("media_kind", "audio");
+    form.set("content_kind", "audio");
+    form.set("source_group", "unit-test-upload-user");
+    form.set("part_index", "0");
+    form.set("part_count", "1");
+    form.set("assembled_file_size", "3");
+    form.set("file_name", "episode.mp3");
+    form.set("mime_type", "audio/mpeg");
+    const response = await worker.fetch(new Request("https://worker.test/admin/media/upload", {
+      method: "POST",
+      headers: { Authorization: "Bearer ordinary-user-token" },
+      body: form,
+    }), baseEnv(), {});
+    assert.equal(response.status, 403);
+    assert.equal(telegramCalls, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("unauthenticated Telegram media upload is rejected before external calls", async () => {
   const originalFetch = globalThis.fetch;
   let calls = 0;
