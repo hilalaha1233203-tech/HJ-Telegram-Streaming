@@ -1024,6 +1024,17 @@ async function handleMediaUpload(request, env) {
   if (!["audio", "video"].includes(mediaKind) || contentKind !== mediaKind) {
     return jsonResponse({ error: "UNSUPPORTED_MEDIA_KIND" }, 400, origin, env);
   }
+  const extension = fileName.split(".").pop().toLowerCase();
+  const allowedExtensions = mediaKind === "audio"
+    ? new Set(["mp3", "m4a", "wav", "aac", "ogg", "flac"])
+    : new Set(["mp4", "webm", "mov", "m4v"]);
+  if (!allowedExtensions.has(extension)) {
+    return jsonResponse({ error: "UNSUPPORTED_MEDIA_FILE_TYPE" }, 415, origin, env);
+  }
+  const expectedMimePrefix = mediaKind + "/";
+  if (mimeType !== "application/octet-stream" && !mimeType.toLowerCase().startsWith(expectedMimePrefix)) {
+    return jsonResponse({ error: "MEDIA_MIME_TYPE_MISMATCH" }, 415, origin, env);
+  }
   if (!(file instanceof File) || file.size < 1 || file.size > TELEGRAM_UPLOAD_PART_LIMIT) {
     return jsonResponse({ error: "MEDIA_PART_SIZE_INVALID", maxPartBytes: TELEGRAM_UPLOAD_PART_LIMIT }, 413, origin, env);
   }
@@ -1119,7 +1130,7 @@ async function handleMediaUpload(request, env) {
       reused: false,
     }, 201, origin, env);
   } catch (error) {
-    logFailure("media_upload_failed", error, { mediaKind, partIndex, partCount });
+    logEvent("media_upload_failed", { mediaKind, partIndex, partCount, code: "MEDIA_UPLOAD_FAILED" });
     return jsonResponse({ error: "MEDIA_UPLOAD_FAILED", detail: "Telegram upload or verified mapping failed. Retry this part with the same upload ID." }, 503, origin, env);
   }
 }
