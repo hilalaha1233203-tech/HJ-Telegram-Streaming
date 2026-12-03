@@ -975,7 +975,7 @@ async function sendTelegramDocument(env, file, fileName, mimeType, caption) {
   const form = new FormData();
   form.set("chat_id", envString(env, "STORAGE_CHAT_ID"));
   form.set("caption", caption);
-  form.set("document", file, fileName);
+  form.set("document", new File([file], fileName, { type: mimeType || "application/octet-stream" }), fileName);
   const response = await fetch("https://api.telegram.org/bot" + token + "/sendDocument", {
     method: "POST",
     body: form,
@@ -1235,12 +1235,16 @@ async function handleTelegramStatus(request, env) {
   ];
   const missing = requiredKeys.filter((key) => !envString(env, key));
   const configured = missing.length === 0;
+  const uploadMissing = ["STORAGE_CHAT_ID"].filter((key) => !envString(env, key));
+  const uploadConfigured = configured && uploadMissing.length === 0;
   return jsonResponse(
     {
       ok: configured,
       telegramConfigured: Boolean(envString(env, "TELEGRAM_BOT_TOKEN")),
       botApiStreaming: true,
       streamingMediaMappingConfigured: configured,
+      uploadConfigured,
+      uploadMissing,
       missing,
     },
     configured ? 200 : 503,
