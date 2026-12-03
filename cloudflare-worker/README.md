@@ -1,102 +1,106 @@
 # HJ GROUPS — Cloudflare Telegram Media Gateway
 
-This directory contains the Cloudflare Worker used for the HJ GROUPS media gateway.
+This directory contains the Cloudflare Worker used by the HJ GROUPS media gateway.
 
 ## Runtime architecture
 
-`HJ web → Cloudflare Worker → verified media mapping → R2 cache → Telegram Bot API on cache miss → browser`
+`HJ web → Cloudflare Worker → verified HJ Web Supabase mapping → R2 hot cache → Telegram Bot API on cache miss → browser`
 
-The original Node/MTProto server at repository root remains intact for rollback and for media that the Bot API path cannot safely serve.
+The production media path is Cloudflare Workers + R2 + Supabase + Telegram Bot API. Voroa remains the website rollback option during cutover. Do not introduce a Node/VPS runtime as the normal media path.
 
 ## Production routes
 
 - `GET /health`
-- `GET /audio/message/:messageId`
-- `HEAD /audio/message/:messageId`
-- `GET /video/message/:messageId`
-- `HEAD /video/message/:messageId`
-- `GET /document/message/:messageId`
-- `HEAD /document/message/:messageId`
-- `GET /media-ticket/:type/message/:messageId`
 - `GET /telegram/status`
+- `GET /telegram/messages` (admin only)
+- `POST /admin/media/upload` (admin only; chunked Telegram upload)
+- `GET /media-ticket/:type/message/:messageId`
+- `GET|HEAD /audio/message/:messageId`
+- `GET|HEAD /video/message/:messageId`
+- `GET|HEAD /document/message/:messageId`
 
-The Worker preserves HTTP range semantics and emits `206`, `Content-Range`, `Content-Length`, and `Accept-Ranges` for satisfiable single-range requests.
+The Worker preserves HTTP single-range semantics and emits `206`, `Content-Range`, `Content-Length`, and `Accept-Ranges` for satisfiable range requests. Protected Premium/VIP/Ads media still requires a verified user entitlement and a signed media ticket.
 
-## Telegram Bot API limit — important
+## Upload replacement
 
-The official Telegram Bot API `getFile` download method currently supports files up to **20 MB**. That means a cache-miss for a larger Telegram file cannot be treated as a successful Cloudflare-only media path.
+Direct public audio writes to Supabase Storage remain blocked. Admin audio/video uploads use `POST /admin/media/upload` instead:
 
-The current HJ production test file is around 23 MB. A real Message 7 test must therefore verify whether that media is already present in the configured R2 cache or whether the request needs to remain on the existing MTProto/Node path. Do not declare large-file Cloudflare streaming production-ready until this is proven.
+1. The browser splits a selected file into deterministic chunks of at most **19 MiB**.
+2. Each part is sent to the Worker with the admin Supabase access token.
+3. The Worker verifies the Supabase admin role, sends each part to the configured Telegram storage chat using the existing bot token, and checks the Telegram-returned file size.
+4. The Worker writes only the verified Bot API `file_id` and source message ID into `public.streaming_media_sources` using the service-role key.
+5. Playback resolves the original message ID through the mapping table and streams verified parts in order. No original Telegram message is edited or deleted.
 
-## Cloudflare resources
+The upload endpoint supports up to 100 parts per file. It is idempotent for a successfully-written part when the browser retries with the same `source_group`. A failed Telegram upload or mapping write returns an error; an orphaned newly-sent derivative message may remain in the storage chat and must not be confused with a verified mapping.
+
+The mapping table is deliberately not bulk-populated. Existing episodes without verified mappings remain unmapped until the one-message HJ Files workflow is run for that exact item. Do not fabricate `file_id` values or bulk-map the approximately 950 existing episodes.
+
+## Telegram Bot API limits
+
+The official cloud Bot API `getFile` download limit is **20 MB**. This Worker accepts no individual source part larger than 19 MiB, leaving a safety margin. Larger local uploads are split into new Telegram document messages; the original source file and any original Telegram message remain untouched. The Worker never claims that an unchunked source above the Bot API limit can be downloaded directly.
+
+## Cloudflare resources and lifecycle
 
 - Worker: `hj-telegram-streaming`
-- R2 bucket: `hj-groups-media`
+- R2 bucket binding: `MEDIA_CACHE` → `hj-groups-media`
 
-R2 is a temporary hot cache only. The Worker does not use a Durable Object or listener/heartbeat coordinator.
+R2 is a temporary hot cache only. New media cache keys use `streaming-cache/`. The reviewed lifecycle configuration in `r2-lifecycle.json` specifies:
 
-## Cache lifecycle
+- `streaming-cache/`: 2 days
+- `tts/`: 7 days
+- `tts-usage/`: 2 days
+- legacy `media/`: 10 minutes
+- incomplete multipart uploads: abort after 7 days
 
-- Object keys used for website media are under the `media/` prefix.
-- R2 is checked before any Telegram Bot API `getFile` call.
-- On an R2 MISS, the Worker resolves the already-verified Telegram source and streams it through the official Bot API path.
-- Successful full-object responses may be written back to R2 as temporary cache entries.
-- The R2 bucket has a lifecycle rule for `media/` objects with an age threshold of 600 seconds (10 minutes).
-- Cloudflare states lifecycle deletion is asynchronous: objects are typically removed within 24 hours after expiration, so 10 minutes is the eligibility/age threshold, **not an exact deletion timestamp**.
+Cloudflare lifecycle deletion is asynchronous; expiration is not an exact deletion timestamp. **The workflow does not automatically apply lifecycle changes.** Live R2 rules must be reviewed and changed only after separate owner approval.
 
-## Environment / secrets
+## Runtime variables and secrets
 
-Configure these in Cloudflare. Never commit secret values:
+Public/non-secret variables are in `wrangler.jsonc`:
 
-```text
-TELEGRAM_BOT_TOKEN
-SUPABASE_URL
-SUPABASE_PUBLISHABLE_KEY
-SUPABASE_SERVICE_ROLE_KEY
-MEDIA_INDEX_SUPABASE_URL
-MEDIA_INDEX_SUPABASE_SERVICE_ROLE_KEY
-HJ_WEB_BASE_URL
-MEDIA_TICKET_SECRET
-CORS_ALLOWED_ORIGINS
-STORAGE_CHAT_ID
-```
+- `SUPABASE_URL`
+- `SUPABASE_PUBLISHABLE_KEY`
+- `HJ_WEB_BASE_URL`
+- `CORS_ALLOWED_ORIGINS`
 
-## Deployment
+Configure these as Worker secrets in Cloudflare; never commit values:
 
-From `cloudflare-worker/`:
+- `TELEGRAM_BOT_TOKEN`
+- `SUPABASE_SERVICE_ROLE_KEY`
+- `MEDIA_TICKET_SECRET`
 
-```bash
-npm install
-npm test
-npm run dry-run
-npx wrangler deploy
-```
+The following non-secret variable is also required to enable uploads:
 
-The repository also keeps the original Node/MTProto implementation so rollback is immediate if a media compatibility test fails.
+- `STORAGE_CHAT_ID` — the private Telegram storage channel/chat ID. It is intentionally not guessed or committed. Until it is configured, `/telegram/status` reports `uploadConfigured: false`; normal playback does not depend on this upload-only setting.
 
-## Verification gate
+## Verification and deployment
 
-Before changing the HJ production streaming URL, verify all of the following against the real Worker:
+For every PR, the workflow runs syntax checks and a Wrangler dry run. It does not deploy Production on push and does not mutate R2 lifecycle rules.
+
+A Production Worker deployment is available only through manual `workflow_dispatch` with `deploy=true`, after separate owner approval. The Cloudflare API token must be configured as a GitHub Actions secret. A successful dry run is not a live deployment or runtime test.
+
+Before cutover, verify:
 
 ```text
 /health
 /telegram/status
-Message 7 HEAD
-Message 7 GET
+/admin/media/upload unauthenticated -> 401
+/admin/media/upload authenticated non-admin -> 403
+/admin/media/upload valid admin + configured storage chat -> mapping created
+GET/HEAD mapped media
 Range bytes=0-524287
 Range bytes=524288-1048575
 multiple seek requests
-download
+Premium/VIP/Ads entitlement and ticket flow
 CORS preflight
 invalid message ID
 unavailable media
-large-file behaviour
+large file split playback
+R2 cache HIT/MISS behaviour
 ```
 
-A successful Worker deployment alone is not sufficient evidence of production readiness.
+Do not switch the website's production streaming URL until the actual Worker and authenticated browser upload tests pass.
 
 ## Rollback
 
-Rollback target is the existing Node/MTProto server and its current deployment. Do not remove that deployment until the Cloudflare path passes the real regression matrix.
-
-The official Telegram Bot API `getFile` download limit is 20 MB. Files above that source limit are **not** bypassed by this Worker. The agreed future handling is a separately-created, verified <=19 MB derivative/chunk set produced by GitHub Actions; originals remain untouched.
+Keep the existing Voroa website deployment available until Cloudflare Pages + Worker + R2 + Supabase smoke tests pass. No original Telegram media, original Supabase Storage object, or Telegram session is deleted or regenerated by this Worker.
