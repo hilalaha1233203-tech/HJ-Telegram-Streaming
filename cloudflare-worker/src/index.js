@@ -298,12 +298,20 @@ async function getIndexedMedia(env, kind, messageId) {
     params.set("storage_chat_id", "eq." + String(storageChatId));
   }
 
-  const rows = await mediaIndexJson(
-    env,
-    "/rest/v1/telegram_media_index?" + params.toString()
-  );
-
-  return Array.isArray(rows) ? rows[0] || null : null;
+  try {
+    const rows = await mediaIndexJson(
+      env,
+      "/rest/v1/telegram_media_index?" + params.toString()
+    );
+    return Array.isArray(rows) ? rows[0] || null : null;
+  } catch (error) {
+    const status = Number(error?.statusCode || 0);
+    const message = String(error?.message || "");
+    if (status === 404 || /PGRST205|relation .*telegram_media_index.*does not exist/i.test(message)) {
+      return null;
+    }
+    throw error;
+  }
 }
 
 async function getEpisodeChunks(env, kind, contentId) {
