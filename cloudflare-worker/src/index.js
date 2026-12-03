@@ -157,6 +157,133 @@ async function mediaIndexJson(env, pathname) {
   );
 }
 
+
+async function getStreamingMediaSources(env, kind, messageId, contentId) {
+  const serviceKey = envString(env, "SUPABASE_SERVICE_ROLE_KEY");
+  if (!serviceKey || !envString(env, "SUPABASE_URL")) {
+    return { present: false, indexed: null, chunkInfo: null, error: null };
+  }
+
+  const params = new URLSearchParams({
+    select: "content_kind,content_id,source_group,part_index,part_count,source_telegram_message_id,media_kind,file_id,file_unique_id,file_name,mime_type,file_size,original_telegram_message_id,assembled_file_size,sha256,duration,width,height,verified_at,updated_at",
+    original_telegram_message_id: "eq." + String(messageId),
+    media_kind: "eq." + String(kind),
+    order: "part_index.asc",
+    limit: String(MAX_CHUNKS_PER_REQUEST),
+  });
+
+  let rows;
+  try {
+    rows = await supabaseJson(
+      env,
+      "/rest/v1/streaming_media_sources?" + params.toString(),
+      serviceKey
+    );
+  } catch (error) {
+    const status = Number(error?.statusCode || 0);
+    const message = String(error?.message || "");
+    if (status === 404 || /PGRST205|relation .*streaming_media_sources.*does not exist/i.test(message)) {
+      return { present: false, indexed: null, chunkInfo: null, error: null };
+    }
+    return { present: false, indexed: null, chunkInfo: null, error };
+  }
+
+  if (!Array.isArray(rows) || rows.length === 0) {
+    return { present: false, indexed: null, chunkInfo: null, error: null };
+  }
+
+  const partCount = Number(rows[0]?.part_count);
+  const sourceGroup = String(rows[0]?.source_group || "").trim();
+  const chunks = rows.map((row) => ({
+    episodeId: Number(contentId),
+    idx: Number(row.part_index),
+    telegramFileId: String(row.file_id || "").trim(),
+    fileUniqueId: String(row.file_unique_id || "").trim(),
+    size: Number(row.file_size),
+    sha256: String(row.sha256 || "").trim().toLowerCase(),
+  }));
+  let totalSize = 0;
+  const seenUniqueIds = new Set();
+
+  const invalid = (detail) => ({
+    present: true,
+    indexed: null,
+    chunkInfo: null,
+    error: Object.assign(new Error(detail), { code: "STREAMING_MEDIA_SOURCES_INVALID" }),
+  });
+
+  if (
+    !Number.isSafeInteger(partCount) ||
+    partCount < 1 ||
+    partCount > MAX_CHUNKS_PER_REQUEST ||
+    rows.length !== partCount ||
+    (partCount > 1 && (!sourceGroup || !["audio", "video"].includes(kind))) ||
+    (partCount === 1 && kind === "document" && !chunks[0]?.telegramFileId)
+  ) {
+    return invalid("Invalid streaming_media_sources part count or source group.");
+  }
+
+  for (let index = 0; index < rows.length; index += 1) {
+    const row = rows[index];
+    const chunk = chunks[index];
+    const rowSourceGroup = String(row.source_group || "").trim();
+    const sourceMessageId = Number(row.source_telegram_message_id);
+    if (
+      Number(row.original_telegram_message_id) !== Number(messageId) ||
+      String(row.media_kind || "") !== String(kind) ||
+      (partCount > 1 && rowSourceGroup !== sourceGroup) ||
+      !Number.isSafeInteger(sourceMessageId) ||
+      sourceMessageId <= 0 ||
+      chunk.idx !== index ||
+      !chunk.telegramFileId ||
+      !chunk.fileUniqueId ||
+      seenUniqueIds.has(chunk.fileUniqueId) ||
+      !Number.isSafeInteger(chunk.size) ||
+      chunk.size <= 0 ||
+      chunk.size > TELEGRAM_CHUNK_LIMIT_BYTES ||
+      !/^[a-f0-9]{64}$/.test(chunk.sha256)
+    ) {
+      return invalid("Invalid streaming_media_sources row at part " + index + ".");
+    }
+    seenUniqueIds.add(chunk.fileUniqueId);
+    totalSize += chunk.size;
+    if (!Number.isSafeInteger(totalSize)) return invalid("Streaming media total size is invalid.");
+  }
+
+  const assembledSize = Number(rows[0]?.assembled_file_size);
+  if (!Number.isSafeInteger(assembledSize) || assembledSize <= 0 || assembledSize !== totalSize) {
+    return invalid("Streaming media assembled size does not match its verified parts.");
+  }
+
+  const first = rows[0];
+  const indexed = {
+    storage_chat_id: Number(envString(env, "STORAGE_CHAT_ID")) || 0,
+    telegram_message_id: Number(messageId),
+    media_kind: kind,
+    file_id: chunks[0].telegramFileId,
+    file_unique_id: chunks[0].fileUniqueId,
+    file_name: String(first.file_name || ""),
+    mime_type: String(first.mime_type || ""),
+    file_size: totalSize,
+    duration: Number(first.duration) || null,
+    width: Number(first.width) || null,
+    height: Number(first.height) || null,
+    updated_at: String(first.updated_at || first.verified_at || ""),
+  };
+
+  return {
+    present: true,
+    indexed,
+    chunkInfo: {
+      present: partCount > 1,
+      chunks,
+      totalSize,
+      error: null,
+    },
+    error: null,
+  };
+}
+
 async function getIndexedMedia(env, kind, messageId) {
   const params = new URLSearchParams({
     select:
@@ -2313,33 +2440,6 @@ async function handleMedia(
   }
 
   try {
-    const indexed = await getIndexedMedia(
-      env,
-      kind,
-      parsedMessageId
-    );
-
-    if (!indexed) {
-      return mediaError(
-        404,
-        "MEDIA_INDEX_NOT_FOUND",
-        origin,
-        env
-      );
-    }
-
-    const size = Number(
-      indexed.file_size
-    );
-    if (!Number.isSafeInteger(size) || size <= 0) {
-      return mediaError(
-        422,
-        "MEDIA_INDEX_SIZE_MISSING",
-        origin,
-        env
-      );
-    }
-
     const policyRow =
       access.row ||
       (
@@ -2353,12 +2453,49 @@ async function handleMedia(
     const contentId =
       Number(policyRow?.id) || 0;
 
-    const chunkInfo =
-      await getEpisodeChunks(
+    const streamingSources = await getStreamingMediaSources(
+      env,
+      kind,
+      parsedMessageId,
+      contentId
+    );
+    if (streamingSources.error) {
+      const invalid = streamingSources.error?.code === "STREAMING_MEDIA_SOURCES_INVALID";
+      return mediaError(
+        invalid ? 422 : 503,
+        invalid ? "STREAMING_MEDIA_SOURCES_INVALID" : "STREAMING_MEDIA_SOURCES_LOOKUP_FAILED",
+        origin,
         env,
-        kind,
-        contentId
+        streamingSources.error?.message || ""
       );
+    }
+
+    const indexed = streamingSources.present
+      ? streamingSources.indexed
+      : await getIndexedMedia(env, kind, parsedMessageId);
+
+    if (!indexed) {
+      return mediaError(
+        404,
+        "MEDIA_INDEX_NOT_FOUND",
+        origin,
+        env
+      );
+    }
+
+    const size = Number(indexed.file_size);
+    if (!Number.isSafeInteger(size) || size <= 0) {
+      return mediaError(
+        422,
+        "MEDIA_INDEX_SIZE_MISSING",
+        origin,
+        env
+      );
+    }
+
+    const chunkInfo = streamingSources.present
+      ? streamingSources.chunkInfo
+      : await getEpisodeChunks(env, kind, contentId);
 
     if (chunkInfo.error) {
       const code =
