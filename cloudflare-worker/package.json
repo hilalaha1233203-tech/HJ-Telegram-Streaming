@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --check src/index.js && node --check src/pure.js",
+    "test": "node --check src/index.js && node --check src/pure.js && node --test tests/*.test.mjs",
     "dry-run": "wrangler deploy --dry-run --outdir .wrangler-dry-run"
   },
   "devDependencies": {
