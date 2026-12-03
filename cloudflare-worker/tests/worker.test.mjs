@@ -49,7 +49,11 @@ test("admin Telegram upload stores only verified Bot API file metadata", async (
       inserted.push(...rows);
       return jsonResponse(rows, 201);
     }
-    if (url.pathname === "/rest/v1/streaming_media_sources") return jsonResponse([]);
+    if (url.pathname === "/rest/v1/streaming_media_sources") {
+      const group = url.searchParams.get("source_group")?.replace(/^eq\\./, "");
+      const part = Number(url.searchParams.get("part_index")?.replace(/^eq\\./, ""));
+      return jsonResponse(inserted.filter((row) => row.source_group === group && row.part_index === part));
+    }
     if (url.hostname === "api.telegram.org" && url.pathname.endsWith("/sendDocument")) {
       telegramCalls += 1;
       const document = init.body.get("document");
@@ -98,6 +102,27 @@ test("admin Telegram upload stores only verified Bot API file metadata", async (
     assert.equal(inserted[0].original_telegram_message_id, 501);
     assert.equal(inserted[0].source_telegram_message_id, 501);
     assert.equal(inserted[0].assembled_file_size, 3);
+
+    const retryForm = new FormData();
+    retryForm.set("file", new File([new Uint8Array([1, 2, 3])], "episode.mp3", { type: "audio/mpeg" }));
+    retryForm.set("media_kind", "audio");
+    retryForm.set("content_kind", "audio");
+    retryForm.set("source_group", "unit-test-upload-501");
+    retryForm.set("part_index", "0");
+    retryForm.set("part_count", "1");
+    retryForm.set("assembled_file_size", "3");
+    retryForm.set("file_name", "episode.mp3");
+    retryForm.set("mime_type", "audio/mpeg");
+    const retry = await worker.fetch(new Request("https://worker.test/admin/media/upload", {
+      method: "POST",
+      headers: { Authorization: "Bearer test-admin-token" },
+      body: retryForm,
+    }), baseEnv(), {});
+    const retryPayload = await retry.json();
+    assert.equal(retry.status, 200);
+    assert.equal(retryPayload.reused, true);
+    assert.equal(telegramCalls, 1);
+    assert.equal(inserted.length, 1);
   } finally {
     globalThis.fetch = originalFetch;
   }
