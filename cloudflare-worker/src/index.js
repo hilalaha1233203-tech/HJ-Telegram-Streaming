@@ -1130,7 +1130,7 @@ async function handleMediaUpload(request, env) {
       reused: false,
     }, 201, origin, env);
   } catch (error) {
-    logEvent("media_upload_failed", { mediaKind, partIndex, partCount, code: "MEDIA_UPLOAD_FAILED" });
+    console.error("HJ media upload failed", { mediaKind, partIndex, partCount, code: "MEDIA_UPLOAD_FAILED" });
     return jsonResponse({ error: "MEDIA_UPLOAD_FAILED", detail: "Telegram upload or verified mapping failed. Retry this part with the same upload ID." }, 503, origin, env);
   }
 }
