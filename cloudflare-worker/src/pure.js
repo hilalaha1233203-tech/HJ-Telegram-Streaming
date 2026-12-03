@@ -1,6 +1,6 @@
 export const MEDIA_TICKET_TTL_MS = 5 * 60 * 1000;
 export const MEDIA_CACHE_PREFIX = "streaming-cache/";
-export const TELEGRAM_BOT_GETFILE_LIMIT_BYTES = 20 * 1024 * 1024;
+export const TELEGRAM_BOT_GETFILE_LIMIT_BYTES = 19 * 1024 * 1024;
 export const TELEGRAM_CHUNK_LIMIT_BYTES = 19 * 1024 * 1024;
 export const MAX_CHUNKS_PER_REQUEST = 20;
 
