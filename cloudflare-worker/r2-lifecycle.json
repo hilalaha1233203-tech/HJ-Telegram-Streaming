@@ -12,7 +12,46 @@
       }
     },
     {
-      "id": "Expire HJ Hot Media",
+      "id": "Expire HJ Streaming Cache",
+      "enabled": true,
+      "conditions": {
+        "prefix": "streaming-cache/"
+      },
+      "deleteObjectsTransition": {
+        "condition": {
+          "type": "Age",
+          "maxAge": 172800
+        }
+      }
+    },
+    {
+      "id": "Expire HJ TTS Cache",
+      "enabled": true,
+      "conditions": {
+        "prefix": "tts/"
+      },
+      "deleteObjectsTransition": {
+        "condition": {
+          "type": "Age",
+          "maxAge": 604800
+        }
+      }
+    },
+    {
+      "id": "Expire HJ TTS Usage",
+      "enabled": true,
+      "conditions": {
+        "prefix": "tts-usage/"
+      },
+      "deleteObjectsTransition": {
+        "condition": {
+          "type": "Age",
+          "maxAge": 172800
+        }
+      }
+    },
+    {
+      "id": "Expire Legacy HJ Media Cache",
       "enabled": true,
       "conditions": {
         "prefix": "media/"
