@@ -1026,6 +1026,81 @@ describe("verified streaming_media_sources and Telegram admin upload", () => {
     });
     expect(state.calls.getFile).toBe(0);
   });
+
+  it("uploads and reassembles two Telegram parts within the 20-part playback cap", async () => {
+    const partSize = TELEGRAM_CHUNK_LIMIT_BYTES_FOR_TEST;
+    const assembledSize = partSize + 1;
+    const group = "multipartgroup01";
+    const firstBytes = new Uint8Array(partSize);
+    const lastBytes = new Uint8Array([7]);
+    const makeForm = (bytes, name, partIndex) => {
+      const form = new FormData();
+      form.set("file", new File([bytes], name, { type: "audio/mpeg" }));
+      form.set("media_kind", "audio");
+      form.set("content_kind", "audio");
+      form.set("source_group", group);
+      form.set("part_index", String(partIndex));
+      form.set("part_count", "2");
+      form.set("assembled_file_size", String(assembledSize));
+      form.set("file_name", "multipart-episode.mp3");
+      form.set("mime_type", "audio/mpeg");
+      return form;
+    };
+
+    const first = await request("/admin/media/upload", {
+      method: "POST",
+      headers: { Origin: ORIGIN, Authorization: "Bearer admin" },
+      body: makeForm(firstBytes, "multipart-episode.part0.mp3", 0),
+    });
+    expect(first.status).toBe(201);
+    const firstPayload = await first.json();
+
+    const second = await request("/admin/media/upload", {
+      method: "POST",
+      headers: { Origin: ORIGIN, Authorization: "Bearer admin" },
+      body: makeForm(lastBytes, "multipart-episode.part1.mp3", 1),
+    });
+    expect(second.status).toBe(201);
+    const secondPayload = await second.json();
+
+    expect(secondPayload.telegramMessageId).toBe(firstPayload.telegramMessageId);
+    expect(state.calls.sendDocument).toBe(2);
+    expect(state.streamingSources).toHaveLength(2);
+    expect(state.streamingSources.map((row) => row.part_index)).toEqual([0, 1]);
+    expect(state.streamingSources.every((row) => /^[a-f0-9]{64}$/.test(row.sha256))).toBe(true);
+    expect(state.streamingSources[0].assembled_file_size).toBe(assembledSize);
+
+    state.media.set("audio:" + firstPayload.telegramMessageId, {
+      index: {
+        storage_chat_id: 12345,
+        telegram_message_id: firstPayload.telegramMessageId,
+        media_kind: "audio",
+        file_id: state.streamingSources[0].file_id,
+        file_unique_id: state.streamingSources[0].file_unique_id,
+        file_name: "multipart-episode.mp3",
+        mime_type: "audio/mpeg",
+        file_size: assembledSize,
+        updated_at: "2026-12-03T00:00:00Z",
+      },
+      policy: {
+        id: 94,
+        story_id: 10,
+        access_type: "free",
+        available: true,
+        episode_number: 1,
+        number: 1,
+      },
+      body: new Uint8Array(),
+    });
+
+    const head = await request("/audio/message/" + firstPayload.telegramMessageId, {
+      method: "HEAD",
+      headers: { Origin: ORIGIN, Range: "bytes=0-1" },
+    });
+    expect(head.status).toBe(206);
+    expect(head.headers.get("Content-Range")).toBe("bytes 0-1/" + assembledSize);
+    expect(head.headers.get("Content-Length")).toBe("2");
+  });
 });
 
 
