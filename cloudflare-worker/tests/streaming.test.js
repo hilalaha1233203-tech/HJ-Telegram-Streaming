@@ -7,6 +7,7 @@ import worker, {
 } from "../src/index.js";
 
 const MB = 1024 * 1024;
+const TELEGRAM_CHUNK_LIMIT_BYTES_FOR_TEST = 19 * MB;
 const ORIGIN = "https://test.example";
 
 const BASE_MEDIA = {
@@ -112,8 +113,10 @@ const CHUNKS = {
 const state = {
   media: new Map(),
   chunks: new Map(),
+  streamingSources: [],
   fileMap: new Map(),
-  calls: { getFile: 0, file: 0 },
+  nextMessageId: 9001,
+  calls: { getFile: 0, file: 0, sendDocument: 0 },
 };
 
 function cloneBaseMedia() {
@@ -155,8 +158,10 @@ async function makeChunkRows(episodeId) {
 function resetState() {
   state.media = cloneBaseMedia();
   state.chunks = new Map();
+  state.streamingSources = [];
   state.fileMap = new Map();
-  state.calls = { getFile: 0, file: 0 };
+  state.nextMessageId = 9001;
+  state.calls = { getFile: 0, file: 0, sendDocument: 0 };
 
   for (const item of state.media.values()) {
     state.fileMap.set(item.index.file_id, {
@@ -212,6 +217,23 @@ async function fakeFetch(input, options = {}) {
       const rows = state.chunks.get(episodeId) || [];
       return json(rows);
     }
+    if (path === "/rest/v1/streaming_media_sources") {
+      if (String(options.method || "GET").toUpperCase() === "POST") {
+        const rows = JSON.parse(String(options.body || "[]"));
+        state.streamingSources.push(...rows);
+        return json(rows, 201);
+      }
+      const group = String(url.searchParams.get("source_group") || "").replace(/^eq\./, "");
+      const rawPart = url.searchParams.get("part_index");
+      const originalId = String(url.searchParams.get("original_telegram_message_id") || "").replace(/^eq\./, "");
+      const kind = String(url.searchParams.get("media_kind") || "").replace(/^eq\./, "");
+      let rows = state.streamingSources.filter((row) => row.media_kind === kind);
+      if (group) rows = rows.filter((row) => row.source_group === group);
+      if (rawPart != null) rows = rows.filter((row) => Number(row.part_index) === Number(rawPart.replace(/^eq\./, "")));
+      if (originalId) rows = rows.filter((row) => Number(row.original_telegram_message_id) === Number(originalId));
+      rows.sort((a, b) => Number(a.part_index) - Number(b.part_index));
+      return json(rows);
+    }
 
     if (path === "/rest/v1/telegram_media_index") {
       const rawId =
@@ -252,6 +274,29 @@ async function fakeFetch(input, options = {}) {
   }
 
   if (url.origin === "https://api.telegram.org") {
+    if (path.includes("/sendDocument")) {
+      state.calls.sendDocument += 1;
+      const file = options.body?.get?.("document");
+      if (!file) return json({ ok: false, description: "missing document" }, 400);
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const messageId = state.nextMessageId++;
+      const fileId = "uploaded-file-" + messageId;
+      const fileUniqueId = "uploaded-unique-" + messageId;
+      state.fileMap.set(fileId, { size: bytes.byteLength, body: bytes, path: "uploaded/" + fileId });
+      return json({
+        ok: true,
+        result: {
+          message_id: messageId,
+          document: {
+            file_id: fileId,
+            file_unique_id: fileUniqueId,
+            file_size: bytes.byteLength,
+            file_name: file.name,
+            mime_type: file.type,
+          },
+        },
+      });
+    }
     if (path.includes("/getFile")) {
       state.calls.getFile += 1;
       let bodyText = "";
@@ -720,6 +765,344 @@ describe("Phase 3 Cloudflare streaming worker", () => {
     expect(state.calls.getFile).toBe(0);
   });
 });
+
+
+describe("verified streaming_media_sources and Telegram admin upload", () => {
+  it("uploads one authenticated part, stores Telegram IDs plus SHA-256, and serves it through the new mapping table", async () => {
+    const bytes = new TextEncoder().encode("new-audio-part");
+    const form = new FormData();
+    form.set("file", new File([bytes], "new-episode.mp3", { type: "audio/mpeg" }));
+    form.set("media_kind", "audio");
+    form.set("content_kind", "audio");
+    form.set("source_group", "uploadgroup01");
+    form.set("part_index", "0");
+    form.set("part_count", "1");
+    form.set("assembled_file_size", String(bytes.byteLength));
+    form.set("file_name", "new-episode.mp3");
+    form.set("mime_type", "audio/mpeg");
+
+    const uploaded = await request("/admin/media/upload", {
+      method: "POST",
+      headers: { Origin: ORIGIN, Authorization: "Bearer admin" },
+      body: form,
+    });
+    expect(uploaded.status).toBe(201);
+    const payload = await uploaded.json();
+    expect(payload).toMatchObject({
+      ok: true,
+      partIndex: 0,
+      partCount: 1,
+      reused: false,
+    });
+    expect(payload.telegramMessageId).toBeGreaterThan(0);
+    expect(state.calls.sendDocument).toBe(1);
+    expect(state.streamingSources).toHaveLength(1);
+    expect(state.streamingSources[0]).toMatchObject({
+      source_group: "uploadgroup01",
+      media_kind: "audio",
+      part_index: 0,
+      part_count: 1,
+      original_telegram_message_id: payload.telegramMessageId,
+      source_telegram_message_id: payload.sourceMessageId,
+      file_size: bytes.byteLength,
+      assembled_file_size: bytes.byteLength,
+      sha256: await sha256Hex(bytes),
+    });
+
+    state.media.set("audio:" + payload.telegramMessageId, {
+      index: {
+        storage_chat_id: 12345,
+        telegram_message_id: payload.telegramMessageId,
+        media_kind: "audio",
+        file_id: state.streamingSources[0].file_id,
+        file_unique_id: state.streamingSources[0].file_unique_id,
+        file_name: "new-episode.mp3",
+        mime_type: "audio/mpeg",
+        file_size: bytes.byteLength,
+        updated_at: "2026-12-03T00:00:00Z",
+      },
+      policy: {
+        id: 91,
+        story_id: 10,
+        access_type: "free",
+        available: true,
+        episode_number: 1,
+        number: 1,
+      },
+      body: bytes,
+    });
+
+    const head = await request("/audio/message/" + payload.telegramMessageId, {
+      method: "HEAD",
+      headers: { Origin: ORIGIN, Range: "bytes=0-1" },
+    });
+    expect(head.status).toBe(206);
+    expect(head.headers.get("Content-Range")).toBe("bytes 0-1/" + bytes.byteLength);
+    expect(head.headers.get("Content-Length")).toBe("2");
+
+    const retryForm = new FormData();
+    retryForm.set("file", new File([bytes], "new-episode.mp3", { type: "audio/mpeg" }));
+    retryForm.set("media_kind", "audio");
+    retryForm.set("content_kind", "audio");
+    retryForm.set("source_group", "uploadgroup01");
+    retryForm.set("part_index", "0");
+    retryForm.set("part_count", "1");
+    retryForm.set("assembled_file_size", String(bytes.byteLength));
+    retryForm.set("file_name", "new-episode.mp3");
+    retryForm.set("mime_type", "audio/mpeg");
+    const retry = await request("/admin/media/upload", {
+      method: "POST",
+      headers: { Origin: ORIGIN, Authorization: "Bearer admin" },
+      body: retryForm,
+    });
+    expect(retry.status).toBe(200);
+    await expect(retry.json()).resolves.toMatchObject({ reused: true });
+    expect(state.calls.sendDocument).toBe(1);
+    expect(state.streamingSources).toHaveLength(1);
+  });
+
+  it("denies anonymous and non-admin upload attempts before Telegram", async () => {
+    const makeForm = () => {
+      const form = new FormData();
+      form.set("file", new File([new Uint8Array([1, 2, 3])], "episode.mp3", { type: "audio/mpeg" }));
+      form.set("media_kind", "audio");
+      form.set("content_kind", "audio");
+      form.set("source_group", "uploadgroup02");
+      form.set("part_index", "0");
+      form.set("part_count", "1");
+      form.set("assembled_file_size", "3");
+      form.set("file_name", "episode.mp3");
+      form.set("mime_type", "audio/mpeg");
+      return form;
+    };
+
+    const anonymous = await request("/admin/media/upload", {
+      method: "POST",
+      headers: { Origin: ORIGIN },
+      body: makeForm(),
+    });
+    expect(anonymous.status).toBe(401);
+
+    const nonAdmin = await request("/admin/media/upload", {
+      method: "POST",
+      headers: { Origin: ORIGIN, Authorization: "Bearer regular-user" },
+      body: makeForm(),
+    });
+    expect(nonAdmin.status).toBe(403);
+    expect(state.calls.sendDocument).toBe(0);
+  });
+
+  it("reports upload as unavailable until STORAGE_CHAT_ID is configured", async () => {
+    const noStorageChat = new Proxy(env, {
+      get(target, property) {
+        if (property === "STORAGE_CHAT_ID") return "";
+        return Reflect.get(target, property);
+      },
+    });
+    const response = await worker.fetch(
+      new Request("https://worker.test/telegram/status"),
+      noStorageChat
+    );
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({
+      uploadConfigured: false,
+      uploadMissing: ["STORAGE_CHAT_ID"],
+    });
+  });
+
+  it("serves multi-part mappings from streaming_media_sources with verified hashes", async () => {
+    const totalSize = TELEGRAM_CHUNK_LIMIT_BYTES_FOR_TEST + 1;
+    const originalId = 9100;
+    const common = {
+      content_kind: "audio",
+      content_id: 92,
+      source_group: "largegroup01",
+      part_count: 2,
+      media_kind: "audio",
+      file_name: "large-episode.mp3",
+      mime_type: "audio/mpeg",
+      original_telegram_message_id: originalId,
+    };
+    state.streamingSources = [
+      {
+        ...common,
+        part_index: 0,
+        source_telegram_message_id: 9100,
+        file_id: "large-part-0",
+        file_unique_id: "large-unique-0",
+        file_size: TELEGRAM_CHUNK_LIMIT_BYTES_FOR_TEST,
+        assembled_file_size: totalSize,
+        sha256: "a".repeat(64),
+      },
+      {
+        ...common,
+        part_index: 1,
+        source_telegram_message_id: 9101,
+        file_id: "large-part-1",
+        file_unique_id: "large-unique-1",
+        file_size: 1,
+        assembled_file_size: null,
+        sha256: "b".repeat(64),
+      },
+    ];
+    state.media.set("audio:" + originalId, {
+      index: {
+        storage_chat_id: 12345,
+        telegram_message_id: originalId,
+        media_kind: "audio",
+        file_id: "large-part-0",
+        file_unique_id: "large-unique-0",
+        file_name: "large-episode.mp3",
+        mime_type: "audio/mpeg",
+        file_size: totalSize,
+        updated_at: "2026-12-03T00:00:00Z",
+      },
+      policy: {
+        id: 92,
+        story_id: 10,
+        access_type: "free",
+        available: true,
+        episode_number: 1,
+        number: 1,
+      },
+      body: new Uint8Array(),
+    });
+
+    const response = await request("/audio/message/" + originalId, {
+      method: "HEAD",
+      headers: { Origin: ORIGIN, Range: "bytes=0-1" },
+    });
+    expect(response.status).toBe(206);
+    expect(response.headers.get("Content-Range")).toBe("bytes 0-1/" + totalSize);
+    expect(response.headers.get("Content-Length")).toBe("2");
+    expect(state.calls.getFile).toBe(0);
+  });
+
+  it("rejects streaming_media_sources rows without valid SHA-256 before Telegram access", async () => {
+    state.streamingSources = [{
+      content_kind: "audio",
+      content_id: 93,
+      source_group: "invalidgrp01",
+      part_index: 0,
+      part_count: 1,
+      source_telegram_message_id: 9200,
+      media_kind: "audio",
+      file_id: "invalid-sha-file",
+      file_unique_id: "invalid-sha-unique",
+      file_name: "invalid.mp3",
+      mime_type: "audio/mpeg",
+      file_size: 3,
+      original_telegram_message_id: 9200,
+      assembled_file_size: 3,
+      sha256: "not-a-hash",
+    }];
+    state.media.set("audio:9200", {
+      index: {
+        storage_chat_id: 12345,
+        telegram_message_id: 9200,
+        media_kind: "audio",
+        file_id: "invalid-sha-file",
+        file_unique_id: "invalid-sha-unique",
+        file_name: "invalid.mp3",
+        mime_type: "audio/mpeg",
+        file_size: 3,
+        updated_at: "2026-12-03T00:00:00Z",
+      },
+      policy: {
+        id: 93,
+        story_id: 10,
+        access_type: "free",
+        available: true,
+        episode_number: 1,
+        number: 1,
+      },
+      body: new Uint8Array([1, 2, 3]),
+    });
+
+    const response = await request("/audio/message/9200");
+    expect(response.status).toBe(422);
+    await expect(response.json()).resolves.toMatchObject({
+      error: "STREAMING_MEDIA_SOURCES_INVALID",
+    });
+    expect(state.calls.getFile).toBe(0);
+  });
+
+  it("uploads and reassembles two Telegram parts within the 20-part playback cap", async () => {
+    const partSize = TELEGRAM_CHUNK_LIMIT_BYTES_FOR_TEST;
+    const assembledSize = partSize + 1;
+    const group = "multipartgroup01";
+    const firstBytes = new Uint8Array(partSize);
+    const lastBytes = new Uint8Array([7]);
+    const makeForm = (bytes, name, partIndex) => {
+      const form = new FormData();
+      form.set("file", new File([bytes], name, { type: "audio/mpeg" }));
+      form.set("media_kind", "audio");
+      form.set("content_kind", "audio");
+      form.set("source_group", group);
+      form.set("part_index", String(partIndex));
+      form.set("part_count", "2");
+      form.set("assembled_file_size", String(assembledSize));
+      form.set("file_name", "multipart-episode.mp3");
+      form.set("mime_type", "audio/mpeg");
+      return form;
+    };
+
+    const first = await request("/admin/media/upload", {
+      method: "POST",
+      headers: { Origin: ORIGIN, Authorization: "Bearer admin" },
+      body: makeForm(firstBytes, "multipart-episode.part0.mp3", 0),
+    });
+    expect(first.status).toBe(201);
+    const firstPayload = await first.json();
+
+    const second = await request("/admin/media/upload", {
+      method: "POST",
+      headers: { Origin: ORIGIN, Authorization: "Bearer admin" },
+      body: makeForm(lastBytes, "multipart-episode.part1.mp3", 1),
+    });
+    expect(second.status).toBe(201);
+    const secondPayload = await second.json();
+
+    expect(secondPayload.telegramMessageId).toBe(firstPayload.telegramMessageId);
+    expect(state.calls.sendDocument).toBe(2);
+    expect(state.streamingSources).toHaveLength(2);
+    expect(state.streamingSources.map((row) => row.part_index)).toEqual([0, 1]);
+    expect(state.streamingSources.every((row) => /^[a-f0-9]{64}$/.test(row.sha256))).toBe(true);
+    expect(state.streamingSources[0].assembled_file_size).toBe(assembledSize);
+
+    state.media.set("audio:" + firstPayload.telegramMessageId, {
+      index: {
+        storage_chat_id: 12345,
+        telegram_message_id: firstPayload.telegramMessageId,
+        media_kind: "audio",
+        file_id: state.streamingSources[0].file_id,
+        file_unique_id: state.streamingSources[0].file_unique_id,
+        file_name: "multipart-episode.mp3",
+        mime_type: "audio/mpeg",
+        file_size: assembledSize,
+        updated_at: "2026-12-03T00:00:00Z",
+      },
+      policy: {
+        id: 94,
+        story_id: 10,
+        access_type: "free",
+        available: true,
+        episode_number: 1,
+        number: 1,
+      },
+      body: new Uint8Array(),
+    });
+
+    const head = await request("/audio/message/" + firstPayload.telegramMessageId, {
+      method: "HEAD",
+      headers: { Origin: ORIGIN, Range: "bytes=0-1" },
+    });
+    expect(head.status).toBe(206);
+    expect(head.headers.get("Content-Range")).toBe("bytes 0-1/" + assembledSize);
+    expect(head.headers.get("Content-Length")).toBe("2");
+  });
+});
+
 
 async function makeExpiredTicket(userId, userAgent) {
   const payload = {
