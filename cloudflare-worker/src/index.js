@@ -3221,57 +3221,54 @@ async function handleTelegramStatus(
     (key) => !envString(env, key)
   );
 
-  if (
-    !mediaIndexUrl(env)
-  ) {
-    missing.push(
-      "MEDIA_INDEX_SUPABASE_URL"
-    );
-  }
+  if (!env?.MEDIA_CACHE) missing.push("MEDIA_CACHE");
 
-  if (
-    !mediaIndexKey(env)
-  ) {
-    missing.push(
-      "MEDIA_INDEX_SUPABASE_SERVICE_ROLE_KEY"
-    );
-  }
-
-  if (!env?.MEDIA_CACHE) {
-    missing.push("MEDIA_CACHE");
-  }
-
-  const uniqueMissing = [
-    ...new Set(missing),
-  ];
+  const uniqueMissing = [...new Set(missing)];
   const uploadMissing = ["STORAGE_CHAT_ID"].filter((key) => !envString(env, key));
   const configured = uniqueMissing.length === 0;
   const uploadConfigured = configured && uploadMissing.length === 0;
 
+  let botIdentity = null;
+  const url = new URL(request.url);
+  if (url.searchParams.get("ping") === "1" && envString(env, "TELEGRAM_BOT_TOKEN")) {
+    try {
+      const response = await fetch(
+        "https://api.telegram.org/bot" + envString(env, "TELEGRAM_BOT_TOKEN") + "/getMe"
+      );
+      const payload = await response.json();
+      if (response.ok && payload?.ok && payload?.result?.id) {
+        botIdentity = {
+          id: Number(payload.result.id),
+          username: String(payload.result.username || ""),
+        };
+      } else {
+        missing.push("TELEGRAM_BOT_TOKEN_INVALID");
+      }
+    } catch {
+      missing.push("TELEGRAM_BOT_API_UNREACHABLE");
+    }
+  }
+
+  const finalMissing = [...new Set(missing)];
+  const finalConfigured = finalMissing.length === 0;
+
   return jsonResponse(
     {
-      ok: configured,
-      uploadConfigured,
+      ok: finalConfigured,
+      uploadConfigured: finalConfigured && uploadMissing.length === 0,
       uploadMissing,
-      telegramConfigured:
-        Boolean(
-          envString(
-            env,
-            "TELEGRAM_BOT_TOKEN"
-          )
-        ),
+      telegramConfigured: Boolean(envString(env, "TELEGRAM_BOT_TOKEN")),
+      botIdentity,
       botApiStreaming: true,
-      r2CacheConfigured:
-        Boolean(env?.MEDIA_CACHE),
+      r2CacheConfigured: Boolean(env?.MEDIA_CACHE),
       durableObjectsUsed: false,
-      mediaIndexConfigured:
-        Boolean(
-          mediaIndexUrl(env) &&
-          mediaIndexKey(env)
-        ),
-      missing: uniqueMissing,
+      mediaIndexConfigured: Boolean(
+        envString(env, "SUPABASE_URL") && envString(env, "SUPABASE_SERVICE_ROLE_KEY")
+      ),
+      mediaIndexSource: "HJ_WEB_SUPABASE_ONLY",
+      missing: finalMissing,
     },
-    configured ? 200 : 503,
+    finalConfigured ? 200 : 503,
     request.headers.get("origin") || "",
     env
   );
