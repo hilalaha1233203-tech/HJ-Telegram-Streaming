@@ -1,0 +1,40 @@
+name: Phase 1 MTProto Workers compatibility probe
+
+on:
+  push:
+    branches:
+      - phase1-mtproto-workers-feasibility-20261204
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "cloudflare-worker/**"
+      - ".github/workflows/phase1-mtproto-probe.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: cloudflare-worker
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install Worker dependencies
+        run: npm install --no-package-lock
+
+      - name: Run Cloudflare Workers compatibility tests
+        run: npm test
+
+      - name: Wrangler dry run
+        run: npx wrangler@4.146.0 deploy --dry-run --outdir .wrangler-dry-run
