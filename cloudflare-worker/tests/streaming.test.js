@@ -399,6 +399,17 @@ beforeEach(async () => {
 });
 
 describe("Phase 3 Cloudflare streaming worker", () => {
+
+  it("keeps legacy media-index lookup inside HJ Web Supabase only", async () => {
+    const response = await request("/audio/message/101");
+    expect(response.status).toBe(200);
+    const urls = vi.mocked(fetch).mock.calls.map(([url]) => String(url));
+    const indexUrl = urls.find((url) => url.includes("/rest/v1/telegram_media_index"));
+    expect(indexUrl).toBeTruthy();
+    expect(indexUrl).toContain(String(env.SUPABASE_URL));
+    expect(indexUrl).not.toContain("tvnxwzrergujgvzvvlim.supabase.co");
+  });
+
   it("does R2 MISS -> Telegram -> R2 and then HIT, including Range/seek/HEAD/416", async () => {
     const first = await request("/audio/message/101", {
       headers: { Origin: ORIGIN, "User-Agent": "HJ-Test/1.0" },
