@@ -68,24 +68,14 @@ function publicKey(env) {
 }
 
 function mediaIndexUrl(env) {
-  const value =
-    envString(env, "MEDIA_INDEX_SUPABASE_URL") ||
-    envString(env, "SUPABASE_URL");
-  if (!value) {
-    throw new Error("Missing MEDIA_INDEX_SUPABASE_URL or SUPABASE_URL.");
-  }
+  const value = envString(env, "SUPABASE_URL");
+  if (!value) throw new Error("Missing SUPABASE_URL.");
   return value;
 }
 
 function mediaIndexKey(env) {
-  const value =
-    envString(env, "MEDIA_INDEX_SUPABASE_SERVICE_ROLE_KEY") ||
-    envString(env, "SUPABASE_SERVICE_ROLE_KEY");
-  if (!value) {
-    throw new Error(
-      "Missing MEDIA_INDEX_SUPABASE_SERVICE_ROLE_KEY or SUPABASE_SERVICE_ROLE_KEY."
-    );
-  }
+  const value = envString(env, "SUPABASE_SERVICE_ROLE_KEY");
+  if (!value) throw new Error("Missing SUPABASE_SERVICE_ROLE_KEY.");
   return value;
 }
 
