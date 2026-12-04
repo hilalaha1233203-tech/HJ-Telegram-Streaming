@@ -11,7 +11,8 @@
     "SUPABASE_PUBLISHABLE_KEY": "sb_publishable_-cZxyr6HeB8H-dXNTUfNww_74XzTM6E",
     "HJ_WEB_BASE_URL": "https://hj-groups-web.pages.dev",
     "CORS_ALLOWED_ORIGINS": "https://hj-groups-web.pages.dev,https://hj-groups-website.getvoroa.com",
-    "MEDIA_INDEX_SUPABASE_URL": "https://tvnxwzrergujgvzvvlim.supabase.co"
+    "MEDIA_INDEX_SUPABASE_URL": "https://tvnxwzrergujgvzvvlim.supabase.co",
+    "STORAGE_CHAT_ID": "-1004394820141"
   },
   "r2_buckets": [
     {
