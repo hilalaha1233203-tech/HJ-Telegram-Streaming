@@ -23,6 +23,8 @@ describe("MTProto Cloudflare Workers compatibility probe", () => {
         reconnectRetries: 0,
         autoReconnect: false,
         channelPollInterval: 60000,
+        deviceModel: "HJ GROUPS Worker probe",
+        systemVersion: "Cloudflare Workers",
       }
     );
 
