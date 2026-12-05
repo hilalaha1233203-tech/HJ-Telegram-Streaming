@@ -13,14 +13,19 @@ function json(data, status = 200) {
   });
 }
 
-function inspectTeleproto() {
+function createProbeClient() {
   const session = new sessions.StringSession("");
   const client = new TelegramClient(session, PROBE_API_ID, PROBE_API_HASH, {
     connectionRetries: 0,
     reconnectRetries: 0,
     autoReconnect: false,
+    timeout: 8,
   });
+  return { session, client };
+}
 
+function inspectTeleproto() {
+  const { session, client } = createProbeClient();
   return {
     packageVersion: client.__version__,
     clientConstructed: client instanceof TelegramClient,
@@ -28,6 +33,39 @@ function inspectTeleproto() {
     socketFactory: client.networkSocket?.name || "anonymous",
     telegramLoginAttempted: false,
   };
+}
+
+async function probeMtprotoConnect() {
+  const { session, client } = createProbeClient();
+  const started = Date.now();
+  let connected = false;
+  try {
+    await client.connect();
+    connected = true;
+    return {
+      ok: true,
+      connected: true,
+      elapsedMs: Date.now() - started,
+      sessionSaved: typeof session.save() === "string",
+      sessionLength: session.save().length,
+      loginAttempted: false,
+      note: "MTProto transport/auth-key connection only; no account login",
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      connected,
+      elapsedMs: Date.now() - started,
+      stage: "mtproto-connect",
+      errorName: error?.name || "Error",
+      errorCode: typeof error?.code === "string" ? error.code : undefined,
+      errorMessage: String(error?.message || "Unknown error").slice(0, 220),
+      loginAttempted: false,
+    };
+  } finally {
+    try { await client.disconnect(); } catch {}
+    try { await client.destroy(); } catch {}
+  }
 }
 
 function probeTelegramTcp() {
@@ -77,6 +115,10 @@ export default {
     if (url.pathname === "/__phase2/tcp-probe") {
       const result = await probeTelegramTcp();
       return json({ ok: result.connected, ...result }, result.connected ? 200 : 502);
+    }
+
+    if (url.pathname === "/__phase2/mtproto-connect") {
+      return json(await probeMtprotoConnect());
     }
 
     return json({ error: "NOT_FOUND" }, 404);
