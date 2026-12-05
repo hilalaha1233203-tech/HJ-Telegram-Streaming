@@ -1,0 +1,34 @@
+name: Phase 2 MTProto Worker Proof
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "cloudflare-worker/**"
+      - ".github/workflows/phase2-mtproto-proof.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  teleproto-worker-bundle:
+    name: Teleproto 1.229.0 Worker bundle proof
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: cloudflare-worker
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install pinned Worker dependencies
+        run: npm install --no-audit --no-fund
+      - name: Check proof Worker syntax
+        run: node --check src/mtproto-proof.js
+      - name: Bundle isolated MTProto proof Worker
+        run: npm run mtproto:proof:dry-run
