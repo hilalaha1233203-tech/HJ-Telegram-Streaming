@@ -3,6 +3,7 @@
   "name": "hj-telegram-streaming-mtproto-proof",
   "main": "./mtproto-proof.js",
   "compatibility_date": "2026-10-06",
-  "workers_dev": false,
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
   "observability": { "enabled": true }
 }
