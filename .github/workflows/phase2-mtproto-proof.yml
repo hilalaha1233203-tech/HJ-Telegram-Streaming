@@ -35,6 +35,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: phase2-mtproto-worker-bundle
-          path: cloudflare-worker/phase2-mtproto-bundle/**
+          path: cloudflare-worker/**
           if-no-files-found: error
           retention-days: 2
+          include-hidden-files: true
