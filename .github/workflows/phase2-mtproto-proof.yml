@@ -31,3 +31,10 @@ jobs:
         run: node --check cloudflare-worker/mtproto-proof.js
       - name: Bundle isolated MTProto proof Worker
         run: npx wrangler@4.146.0 deploy --dry-run --config cloudflare-worker/wrangler.mtproto-proof.jsonc --outdir cloudflare-worker/.wrangler-mtproto-proof
+      - name: Upload isolated Worker bundle for runtime probe
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase2-mtproto-worker-bundle
+          path: cloudflare-worker/.wrangler-mtproto-proof/**
+          if-no-files-found: error
+          retention-days: 2
