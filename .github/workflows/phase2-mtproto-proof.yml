@@ -27,7 +27,7 @@ jobs:
         with:
           node-version: 22
       - name: Install pinned Worker dependencies
-        run: npm install --no-audit --no-fund
+        run: npm install --no-audit --no-fund --legacy-peer-deps --package-lock=false
       - name: Check proof Worker syntax
         run: node --check src/mtproto-proof.js
       - name: Bundle isolated MTProto proof Worker
