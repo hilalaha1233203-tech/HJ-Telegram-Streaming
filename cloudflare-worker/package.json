@@ -6,15 +6,11 @@
   "scripts": {
     "test": "vitest run",
     "dev": "wrangler dev",
-    "dry-run": "wrangler deploy --dry-run --outdir .wrangler-dry-run",
-    "mtproto:proof:dry-run": "wrangler deploy --dry-run --config wrangler.mtproto-proof.jsonc --outdir .wrangler-mtproto-proof"
+    "dry-run": "wrangler deploy --dry-run --outdir .wrangler-dry-run"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.3.7",
     "vitest": "^4.1.0",
     "wrangler": "4.146.0"
-  },
-  "dependencies": {
-    "teleproto": "1.229.0"
   }
 }
