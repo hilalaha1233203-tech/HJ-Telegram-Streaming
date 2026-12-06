@@ -1,0 +1,41 @@
+name: Phase 2 MTProto Isolated Worker Deploy
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deploy-isolated-proof:
+    name: Deploy isolated MTProto proof Worker
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install locked dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Verify proof Worker syntax
+        run: node --check cloudflare-worker/mtproto-proof.js
+
+      - name: Deploy isolated proof Worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          test -n "$CLOUDFLARE_API_TOKEN"
+          test -n "$CLOUDFLARE_ACCOUNT_ID"
+          npx wrangler@4.146.0 deploy --config cloudflare-worker/wrangler.mtproto-proof.jsonc
+
+      - name: Print isolated test endpoint
+        run: |
+          echo "Isolated proof endpoint:"
+          echo "https://hj-telegram-streaming-mtproto-proof.hilalaha1233203.workers.dev/__phase2/mtproto-connect"
