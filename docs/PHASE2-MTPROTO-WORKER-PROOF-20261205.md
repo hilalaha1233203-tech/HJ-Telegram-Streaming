@@ -1,99 +1,81 @@
 # Phase 2 — MTProto Worker Compatibility Proof
 
-Date: 2026-12-05
+Last verified: 2026-12-06  
+Status: **BUILD + ISOLATED WORKER TCP VERIFIED; MTProto HANDSHAKE / SCAN / MEDIA NOT VERIFIED.**
 
-Status: **BUNDLE VERIFIED; LIVE WORKER TCP RUNTIME PROOF STILL REQUIRED.**
-
-## Baseline
+## Scope and safety
 
 - Repository: `hilalaha1233203-tech/HJ-Telegram-Streaming`
 - Base: `main` at `3069e0fa42d376f06928344d2559b5d1351c474f`
 - Proof branch: `phase2-mtproto-worker-proof-20261205`
 - Draft PR: [#12 — Phase 2 MTProto Worker compatibility proof](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/pull/12)
-- Latest proof commit: `8307fffac3c5d63b9dc9f0733650450869f4dd49`
-- Existing Worker compatibility date: `2026-10-06`
-- Root lockfile resolves `teleproto@1.229.0` with a pinned npm tarball integrity hash.
+- Verified proof head at last check: `9b9cbc89ecdcea7d7c6598f61c00f779903c2b03`
+- This is an isolated proof only. No production Worker, website, R2, Supabase, or Telegram session was changed.
 
-## Exact Teleproto 1.229.0 source inspection
+## Verified evidence
 
-Inspected the `v1.229.0` source tag, not the moving default branch.
+### CI on proof head `9b9cbc89ecdcea7d7c6598f61c00f779903c2b03`
 
-- `TelegramBaseClient` exposes a `networkSocket` constructor option; its default is `PromisedNetSockets`.
-- `PromisedNetSockets` imports `node:net` and uses `new net.Socket()`, `connect()`, `write()`, data/error/close events, `setNoDelay()`, `setKeepAlive()`, and `destroy()`.
-- `StringSession` extends `MemorySession`; it holds the auth key in memory and serializes it to a session string. It does not need disk persistence for ordinary operation.
-- `StoreSession` uses `node-localstorage` and disk-backed persistence. It must not be used as the Worker session store.
-- The package root imports the sessions namespace, including `StoreSession`; that dependency is present in the bundle, but the proof instantiates only an empty `StringSession` and does not create a disk store.
-- The proof constructs a client with placeholder-only API parameters. It does not call `connect()`, `start()`, or any Telegram API method.
+- [Phase 2 MTProto Worker Proof run #11](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/actions/runs/47555143125): **SUCCESS**
+  - Repository lockfile dependency installation: passed
+  - Proof Worker syntax check: passed
+  - Isolated Wrangler bundle/dry-run: passed
+  - Bundle artifact upload: passed
+  - Artifact: `phase2-mtproto-worker-bundle`, artifact ID `15947656685`, SHA-256 `364e65d17d008a15a2f76a50f3a7ce1913e847911208e3219e85faf7e34b18ad`
+- [Existing streaming regression run #205](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/actions/runs/47555143186): **SUCCESS**
+  - Syntax and Node compatibility checks: passed
+  - Cloudflare Worker integration tests: passed
+  - Production Worker dry-run: passed
+  - Containerless source guard: passed
+  - Live Telegram runtime/CORS steps are informational, not live production verification.
 
-Source files:
-- https://github.com/sanyok12345/teleproto/blob/v1.229.0/teleproto/client/telegramBaseClient.ts
-- https://github.com/sanyok12345/teleproto/blob/v1.229.0/teleproto/extensions/PromisedNetSockets.ts
-- https://github.com/sanyok12345/teleproto/blob/v1.229.0/teleproto/sessions/StringSession.ts
-- https://github.com/sanyok12345/teleproto/blob/v1.229.0/teleproto/sessions/StoreSession.ts
+### Isolated Cloudflare runtime TCP probe (2026-12-06)
 
-## Isolated proof implementation
+A separate temporary Worker named `hj-mtproto-free-tcp-probe-20261206` was deployed solely for a no-payload TCP check. User-tested responses:
 
-Added only on the proof branch:
-- `cloudflare-worker/mtproto-proof.js`: isolated proof handler with:
-  - `/__phase2/status`: constructs `TelegramClient` with an empty in-memory `StringSession`; no Telegram login.
-  - `/__phase2/tcp-probe`: fixed TCP connect probe to Telegram production DC2 IPv4 `149.154.167.51:443`; it sends no Telegram payload or credentials and closes the socket immediately.
-- `cloudflare-worker/wrangler.mtproto-proof.jsonc`: separate Worker config with no production bindings and `workers_dev: false`.
-- `.github/workflows/phase2-mtproto-proof.yml`: installs using the repository lockfile, checks syntax, and runs an isolated Wrangler dry-run.
-- The proof file is outside `cloudflare-worker/src` so the existing production containerless source guard remains intact. It is not imported by or wired into the production Worker.
+- `/__phase2/status`: `ok: true`, runtime `cloudflare-workers`, `nodeNet: true`.
+- `/__phase2/tcp-probe`: `ok: true`, TCP connection to Telegram DC2 `149.154.167.51:443`, elapsed `29 ms`, `payloadSent: false`.
 
-## CI evidence
+The temporary Worker was then deleted. A subsequent Cloudflare GET returned HTTP 404, confirming deletion. The production Worker was not modified.
 
-Latest Phase 2 proof workflow:
-- [Run #47553896329 — Phase 2 MTProto Worker Proof](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/actions/runs/47553896329)
-- Result: **success**
-- Steps passed: root dependency installation, proof source syntax check, isolated Wrangler dry-run.
-- Wrangler version: `4.146.0`.
-- Bundle: **3559.54 KiB total / 418.02 KiB gzip**.
-- No bindings found in the isolated proof Worker config.
+### Package/source inspection
 
-Existing Worker regression workflow on the same final proof commit:
-- [Run #47553896308 — Verify streaming server](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/actions/runs/47553896308)
-- Result: **success**
-- Passed: dependency installation, existing syntax/Node compatibility checks, Worker integration tests, production Worker dry-run, and containerless source guard.
-
-Earlier failures were diagnosed and fixed on the proof branch:
-- First install attempt failed in npm's dependency resolver; the proof was changed to use the repository's existing root lockfile.
-- Existing source guard initially flagged the proof's `node:net` import while it was inside `src`; moving the isolated proof entry outside the production source tree restored the guard.
-- The final commit has green Phase 2 proof CI and green existing streaming regression CI.
-
-## Cloudflare platform facts
-
-- The Worker compatibility date `2026-10-06` is later than Cloudflare's `2026-08-04` Node.js compatibility default date.
-- Cloudflare documents that `node:net` creates outbound TCP sockets through the Workers `cloudflare:sockets` implementation.
-- Cloudflare documents that `net.Server` is not supported; this package uses client sockets, not a listening server.
-- Current Workers Free limits include 100,000 requests/day, 10 ms CPU per invocation, 128 MB memory, and 6 simultaneous outgoing connections per request.
-
-Official docs:
-- https://developers.cloudflare.com/workers/runtime-apis/nodejs/net/
-- https://developers.cloudflare.com/workers/runtime-apis/tcp-sockets/
-- https://developers.cloudflare.com/workers/configuration/compatibility-flags/
-- https://developers.cloudflare.com/workers/platform/limits/
+- Exact dependency is locked to `teleproto@1.229.0`.
+- The package's default transport uses `node:net`; its client socket API is compatible enough to bundle and the isolated TCP probe confirmed outbound TCP from a Worker runtime.
+- `StringSession` is in-memory. Do not use disk-backed `StoreSession` in Workers.
+- Proof entrypoint: `cloudflare-worker/mtproto-proof.js`.
+- Separate config: `cloudflare-worker/wrangler.mtproto-proof.jsonc`; it uses `workers_dev: true`, has no production bindings, and is not imported by the production Worker.
 
 ## What is VERIFIED
 
-- Exact locked Teleproto package source inspected.
-- Teleproto package resolves and bundles in the isolated Worker build.
-- Isolated proof Worker JavaScript syntax passes.
-- Wrangler dry-run passes and reports a 418.02 KiB gzip bundle.
-- Existing production Worker CI regression suite and source guard pass on the same proof PR commit.
-- No production Worker code/configuration, deployment, R2, Supabase, website, or Telegram session was changed.
+- Exact locked package resolves and bundles in the isolated Worker build.
+- Proof source syntax and Wrangler dry-run pass.
+- Existing streaming regression CI passes on the same proof head.
+- Cloudflare Workers runtime can open an outbound TCP socket to Telegram DC2 using `node:net`.
+- The temporary TCP-only Worker was deleted and deletion verified.
+- No Telegram protocol payload, login, API credentials, or session were used for the TCP probe.
+- No production system was changed.
 
 ## What is NOT VERIFIED
 
-- The proof Worker has **not** been deployed or executed in Cloudflare's remote Workers runtime.
-- The `/__phase2/tcp-probe` route has not run; outbound TCP connectivity to Telegram DC2 is therefore not yet verified.
-- Teleproto's socket event behavior, `setKeepAlive`, and full MTProto handshake are not runtime-verified inside Workers.
-- Telegram authentication, channel history scan, media download, and R2 streaming are not tested.
-- The Free-plan 10 ms CPU ceiling may be a blocker for synchronous MTProto cryptographic work; actual handshake CPU has not been measured. Do not promise Free-plan viability until measured.
-- No session exists and none was created.
+- Teleproto's full socket event lifecycle and MTProto auth-key handshake in a deployed Worker.
+- Telegram account authorization/session import.
+- Channel history scan and channel pagination.
+- Downloading Telegram media of different sizes, including files over 20 MB.
+- R2 hot-cache write/read, range streaming, concurrency/single-flight, and expiry/cleanup when MTProto is the source.
+- Cloudflare Free 10 ms CPU budget under real MTProto cryptographic and parsing workload.
+- End-to-end free-tier viability.
 
-## Phase 2 decision
+The `/__phase2/mtproto-connect` route in the isolated proof entrypoint has **not** been executed in a deployed proof Worker. Its result is still required. The empty in-memory session is not a Telegram account session. No Telegram session exists in this work and none has been generated.
 
-**Conditional GO for a temporary isolated Cloudflare runtime probe only.** The package/build compatibility gate passed. Phase 2 cannot be marked fully end-to-end verified until the isolated proof Worker is executed remotely and the fixed Telegram DC2 TCP probe succeeds. This can be done without a Telegram session and without touching the production Worker, but it requires a temporary non-production Worker preview deployment.
+## Free-plan decision
 
-After TCP proof, the next separate gate is a session-based Telegram handshake. Keep the session out of chat, Git, browser code, Supabase metadata, and logs.
+Cloudflare Workers Free currently has a 10 ms CPU limit per invocation. Network wait time is not equivalent to CPU time; MTProto cryptographic work, parsing, and media transfer still need real runtime measurement. Do not promise unlimited media size or end-to-end Free-plan operation until handshake, scan, and media tests pass. The successful TCP test alone does not establish these capabilities.
+
+## Next gate — isolated MTProto connect only
+
+The next test must use the isolated proof Worker and must not touch the production Worker. Deploy the exact proof branch artifact/config, call only `/__phase2/mtproto-connect`, and capture the JSON result and CPU/duration evidence. Do not add a real Telegram session yet. If the handshake passes, proceed to a tightly scoped channel scan test; then test one media file and R2 cache behavior before deciding whether the desired workflow is feasible on the Free plan.
+
+## Phase decision
+
+**Conditional GO for the next isolated MTProto connect test. Phase 2 remains IN PROGRESS, not complete.** Build, regression, and outbound TCP gates are verified; account auth, channel scan, media download, and Free-plan capacity remain open.
