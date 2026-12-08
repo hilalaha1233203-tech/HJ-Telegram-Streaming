@@ -119,9 +119,14 @@ export async function scanTelegramChannel({ env, source, type = "audio", limit =
   const entity = await client.getEntity(normalizedSource.value);
   const sourcePeerId = normalizeTelegramPeerId(entity?.id ?? entity?.channelId);
   const sourceAccessHash = String(entity?.accessHash ?? entity?.access_hash ?? '').trim();
-  if (!sourcePeerId || !/^-?\\d+$/.test(sourceAccessHash) || sourceAccessHash === '0') {
+  if (!sourcePeerId) {
     const error = new Error("Telegram did not resolve this source to a channel peer ID.");
     error.code = "TELEGRAM_CHANNEL_PEER_ID_UNAVAILABLE";
+    throw error;
+  }
+  if (!/^-?\d+$/.test(sourceAccessHash) || sourceAccessHash === '0') {
+    const error = new Error("Telegram did not return the account-scoped channel access hash.");
+    error.code = "TELEGRAM_CHANNEL_ACCESS_HASH_UNAVAILABLE";
     throw error;
   }
 
