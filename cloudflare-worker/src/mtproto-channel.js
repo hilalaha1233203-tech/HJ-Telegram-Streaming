@@ -1,4 +1,4 @@
-import { TelegramClient, sessions } from "teleproto";
+import { Api, TelegramClient, sessions } from "teleproto";
 import {
   buildTelegramScanPage,
   normalizeTelegramChannelSource,
@@ -118,7 +118,8 @@ export async function scanTelegramChannel({ env, source, type = "audio", limit =
   const client = clientOverride || await getAuthorizedMtprotoClient(env);
   const entity = await client.getEntity(normalizedSource.value);
   const sourcePeerId = normalizeTelegramPeerId(entity?.id ?? entity?.channelId);
-  if (!sourcePeerId) {
+  const sourceAccessHash = String(entity?.accessHash ?? entity?.access_hash ?? '').trim();
+  if (!sourcePeerId || !/^-?\\d+$/.test(sourceAccessHash) || sourceAccessHash === '0') {
     const error = new Error("Telegram did not resolve this source to a channel peer ID.");
     error.code = "TELEGRAM_CHANNEL_PEER_ID_UNAVAILABLE";
     throw error;
@@ -135,6 +136,7 @@ export async function scanTelegramChannel({ env, source, type = "audio", limit =
     filtered.push(normalizeTelegramScanMessage({
       id: message.id,
       sourcePeerId,
+      sourceAccessHash,
       document: metadata.document,
       fileName: metadata.fileName,
       mimeType: metadata.mimeType,
@@ -153,6 +155,7 @@ export async function scanTelegramChannel({ env, source, type = "audio", limit =
   return {
     ...page,
     sourcePeerId,
+    sourceAccessHash,
     source: normalizedSource.value,
     scannedCount: filtered.length,
   };
@@ -163,25 +166,23 @@ export function resetMtprotoClientForTests() {
   clientConfigFingerprint = "";
 }
 
-export async function resolveTelegramSourceMessage({ env, sourcePeerId, messageId, clientOverride } = {}) {
+export async function resolveTelegramSourceMessage({ env, sourcePeerId, sourceAccessHash, messageId, clientOverride } = {}) {
   const peerId = normalizeTelegramPeerId(sourcePeerId);
+  const accessHash = String(sourceAccessHash || '').trim();
   const id = Number(messageId);
-  if (!peerId || !Number.isSafeInteger(id) || id <= 0) {
-    const error = new Error("Invalid Telegram source peer or message ID.");
+  if (!peerId || !/^-?\\d+$/.test(accessHash) || accessHash === '0' || !Number.isSafeInteger(id) || id <= 0) {
+    const error = new Error("Invalid Telegram source peer, access hash or message ID.");
     error.code = "INVALID_TELEGRAM_SOURCE_IDENTITY";
     throw error;
   }
   const client = clientOverride || await getAuthorizedMtprotoClient(env);
-  const rawChannelId = Number(peerId.slice(4));
-  const entity = await client.getEntity(rawChannelId);
-  const entityPeerId = normalizeTelegramPeerId(entity?.id ?? entity?.channelId);
-  if (entityPeerId !== peerId) {
-    const error = new Error("Resolved Telegram channel does not match the saved source peer ID.");
-    error.code = "TELEGRAM_SOURCE_PEER_MISMATCH";
-    throw error;
-  }
-  const messages = await client.getMessages(entity, { ids: [id] });
+  const rawChannelId = BigInt(peerId.slice(4));
+  const inputPeer = new Api.InputPeerChannel({
+    channelId: rawChannelId,
+    accessHash: BigInt(accessHash),
+  });
+  const messages = await client.getMessages(inputPeer, { ids: [id] });
   const message = Array.isArray(messages) ? messages[0] : null;
   if (!message || Number(message.id) !== id || !message.file) return null;
-  return { client, entity, message };
+  return { client, entity: inputPeer, message };
 }
