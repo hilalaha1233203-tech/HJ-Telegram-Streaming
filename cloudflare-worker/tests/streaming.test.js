@@ -260,6 +260,8 @@ async function fakeFetch(input, options = {}) {
       )?.[1];
 
       if (!item) return json([]);
+      const sourcePeerId = url.searchParams.get("telegram_source_peer_id")?.replace(/^eq\\./, "");
+      if (sourcePeerId && String(item.policy.telegram_source_peer_id || "") !== sourcePeerId) return json([]);
       return json([item.policy]);
     }
 
@@ -447,9 +449,13 @@ describe("Phase 3 channel-pinned playback guard", () => {
     const response = await request("/audio/message/101?source_peer_id=-100123456", {
       headers: { Origin: ORIGIN },
     });
-    expect(response.status).toBe(503);
-    await expect(response.json()).resolves.toMatchObject({
-      error: "MTPROTO_SOURCE_MAPPING_NOT_READY",
+    state.media.get("audio:101").policy.telegram_source_peer_id = "-100123456";
+    const retried = await request("/audio/message/101?source_peer_id=-100123456", {
+      headers: { Origin: ORIGIN },
+    });
+    expect(retried.status).toBe(503);
+    await expect(retried.json()).resolves.toMatchObject({
+      error: "MTPROTO_CONFIG_MISSING",
     });
     expect(state.calls.getFile).toBe(0);
   });
@@ -465,15 +471,16 @@ describe("Phase 3 channel-pinned playback guard", () => {
     expect(state.calls.getFile).toBe(0);
   });
 
-  it("does not mint a legacy message-only ticket for a source-pinned episode", async () => {
+  it("binds protected source-pinned tickets to the original Telegram peer ID", async () => {
+    state.media.get("audio:101").policy.telegram_source_peer_id = "-100123456";
+    state.media.get("audio:101").policy.access_type = "premium";
     const response = await request("/media-ticket/audio/message/101?source_peer_id=-100123456", {
-      headers: { Origin: ORIGIN, Authorization: "Bearer admin" },
+      headers: { Origin: ORIGIN, Authorization: "Bearer admin", "User-Agent": "HJ-Test/1.0" },
     });
-    expect(response.status).toBe(503);
-    await expect(response.json()).resolves.toMatchObject({
-      error: "MTPROTO_SOURCE_MAPPING_NOT_READY",
-    });
-    expect(state.calls.getFile).toBe(0);
+    expect(response.status).toBe(200);
+    const payload = await response.json();
+    expect(payload.url).toContain("source_peer_id=-100123456");
+    expect(payload.url).toContain("ticket=");
   });
 });
 
