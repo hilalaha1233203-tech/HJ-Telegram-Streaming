@@ -25,6 +25,11 @@ export function normalizeTelegramChannelSource(value) {
   return null;
 }
 
+export function normalizeTelegramPeerId(value) {
+  const peerId = String(value ?? "").trim();
+  return /^-100\\d+$/.test(peerId) ? peerId : null;
+}
+
 export function normalizeTelegramScanMessage(message = {}) {
   const media = message.media || message.document || message.audio || message.video || {};
   const attributes = Array.isArray(media.attributes) ? media.attributes : [];
@@ -37,6 +42,7 @@ export function normalizeTelegramScanMessage(message = {}) {
   const date = Number.isFinite(timestamp) && timestamp > 0 ? new Date(timestamp * 1000).toISOString() : null;
   return {
     messageId: id,
+    sourcePeerId: normalizeTelegramPeerId(message.sourcePeerId || message.peerId || message.channelId),
     fileName: String(message.fileName || filename?.fileName || filename?.file_name || ""),
     mimeType: String(message.mimeType || media.mimeType || media.mime_type || ""),
     size: Number(message.size || media.size || media.fileSize || media.file_size || 0),
@@ -54,7 +60,8 @@ export function buildTelegramScanPage(messages, limit = 100) {
   const safeLimit = Number.isSafeInteger(Number(limit)) ? Math.min(100, Math.max(1, Number(limit))) : 100;
   const seen = new Set();
   const normalized = [];
-  for (const raw of Array.isArray(messages) ? messages : []) {
+  const rawMessages = Array.isArray(messages) ? messages : [];
+  for (const raw of rawMessages) {
     const item = normalizeTelegramScanMessage(raw);
     if (!item || seen.has(item.messageId)) continue;
     seen.add(item.messageId);
@@ -62,5 +69,5 @@ export function buildTelegramScanPage(messages, limit = 100) {
     if (normalized.length >= safeLimit) break;
   }
   const nextOffsetId = normalized.length ? Math.min(...normalized.map((item) => item.messageId)) : null;
-  return { messages: normalized, nextOffsetId, hasMore: normalized.length === safeLimit };
+  return { messages: normalized, nextOffsetId, hasMore: rawMessages.length >= safeLimit };
 }
