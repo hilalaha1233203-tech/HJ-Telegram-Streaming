@@ -1,7 +1,7 @@
 # Phase 3 — Admin Scan + Add (Worker)
 
 Date: 2026-12-08  
-Status: **ISOLATED SCAN CONTRACT + METADATA HELPERS IMPLEMENTED; LIVE TELEGRAM / SOURCE-AWARE PLAYBACK NOT VERIFIED.**
+Status: **MTProto SCAN + SOURCE-PINNED PLAYBACK CODE IMPLEMENTED; LIVE SESSION / CHANNEL TESTS PENDING.**
 
 ## Goal
 
@@ -58,3 +58,21 @@ Admin auth; source validation; public/private source parsing; mock channel resol
 - The current Phase 2 proof is not an authorized account session. A real MTProto handshake, saved session, channel resolution/history scan, and message media lookup are not verified.
 - Source-aware playback by immutable channel peer + message ID is not implemented yet. It must be completed and tested before Phase 3 can be called end-to-end complete.
 - No live Telegram scan or playback is claimed by this branch.
+
+## Current Phase 3 implementation
+
+- Added a Worker-side MTProto adapter using pinned `teleproto@1.229.0`, `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, and `TELEGRAM_SESSION`. It connects only when these Worker secrets are configured and verifies `isUserAuthorized()`.
+- Admin-only `GET /telegram/scan` resolves the saved public username/private channel reference, fetches bounded history, filters Audio/Video/Document metadata, returns the stable canonical channel peer ID (`-100...`) and message IDs, and performs no database writes.
+- Scan pages use the oldest raw Telegram message ID as cursor, including pages with no matching media, so pagination does not stall.
+- Source-pinned GET/HEAD media routes resolve the exact Telegram channel peer + message ID using MTProto `getMessages({ ids })` and `iterDownload`; single-range/seek/HEAD semantics are implemented.
+- Protected media tickets are signed with both message ID and source peer ID. Policy lookup is channel-scoped, including book-volume JSON mappings.
+- Existing Bot API indexed-media routes remain unchanged for legacy rows without source peer mapping. Source-pinned requests never fall back to message-ID-only Bot API lookup.
+- `nodejs_compat` is enabled for the pinned Teleproto runtime. No session or API credentials are committed.
+
+## Runtime verification still required
+
+- The code is not deployed to Production. No MTProto API credentials or Telegram session have been configured in this branch's Worker environment.
+- A real authorized session must pass connect + `isUserAuthorized()`, resolve the saved channel, scan several pages, and return a stable `-100...` peer ID.
+- Verify exact channel + message lookup, audio/video/document HEAD, GET, Range, and protected ticket playback on a real channel.
+- Private invite links are supported only after the Telegram account has joined the channel; otherwise use the private `t.me/c/...` link after joining.
+- Phase 4 will add R2 on-demand caching for source-pinned MTProto media. This Phase 3 path currently streams from MTProto directly and does not claim R2 cache coverage.
