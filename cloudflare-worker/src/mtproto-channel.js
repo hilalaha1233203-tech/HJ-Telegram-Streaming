@@ -29,7 +29,7 @@ function getTelegramConfig(env) {
   return { apiId, apiHash, session };
 }
 
-async function getAuthorizedClient(env) {
+export async function getAuthorizedMtprotoClient(env) {
   const config = getTelegramConfig(env);
   const fingerprint = [config.apiId, config.apiHash, config.session].join(":");
   if (!clientPromise || clientConfigFingerprint !== fingerprint) {
@@ -115,7 +115,7 @@ export async function scanTelegramChannel({ env, source, type = "audio", limit =
 
   const safeLimit = Math.min(100, Math.max(1, Number(limit) || 100));
   const safeOffset = Math.max(0, Number(offsetId) || 0);
-  const client = clientOverride || await getAuthorizedClient(env);
+  const client = clientOverride || await getAuthorizedMtprotoClient(env);
   const entity = await client.getEntity(normalizedSource.value);
   const sourcePeerId = normalizeTelegramPeerId(entity?.id ?? entity?.channelId);
   if (!sourcePeerId) {
@@ -161,4 +161,27 @@ export async function scanTelegramChannel({ env, source, type = "audio", limit =
 export function resetMtprotoClientForTests() {
   clientPromise = null;
   clientConfigFingerprint = "";
+}
+
+export async function resolveTelegramSourceMessage({ env, sourcePeerId, messageId, clientOverride } = {}) {
+  const peerId = normalizeTelegramPeerId(sourcePeerId);
+  const id = Number(messageId);
+  if (!peerId || !Number.isSafeInteger(id) || id <= 0) {
+    const error = new Error("Invalid Telegram source peer or message ID.");
+    error.code = "INVALID_TELEGRAM_SOURCE_IDENTITY";
+    throw error;
+  }
+  const client = clientOverride || await getAuthorizedMtprotoClient(env);
+  const rawChannelId = Number(peerId.slice(4));
+  const entity = await client.getEntity(rawChannelId);
+  const entityPeerId = normalizeTelegramPeerId(entity?.id ?? entity?.channelId);
+  if (entityPeerId !== peerId) {
+    const error = new Error("Resolved Telegram channel does not match the saved source peer ID.");
+    error.code = "TELEGRAM_SOURCE_PEER_MISMATCH";
+    throw error;
+  }
+  const messages = await client.getMessages(entity, { ids: [id] });
+  const message = Array.isArray(messages) ? messages[0] : null;
+  if (!message || Number(message.id) !== id || !message.file) return null;
+  return { client, entity, message };
 }
