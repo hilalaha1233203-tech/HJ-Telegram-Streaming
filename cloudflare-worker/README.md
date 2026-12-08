@@ -240,3 +240,27 @@ Required public Worker variables are defined in `wrangler.jsonc`: `SUPABASE_URL`
 ## Production deployment gate
 
 The Worker workflow runs verification and Wrangler dry-run only when manually dispatched with `deploy=false`. A Production deployment requires a separate manual dispatch with `deploy=true` after the owner has reviewed the current PR and confirmed all secrets/bindings. It does not deploy on push and does not modify R2 lifecycle rules.
+
+## Phase 3 — single-channel MTProto scan and immutable source playback
+
+Admin workflow:
+- Save one active public username or channel link in HJ Web Management & Settings.
+- `GET /telegram/scan` is admin-authenticated and uses the saved source. It reads Telegram history only and never inserts episode rows.
+- The Worker resolves the channel through the authorized MTProto user session and returns metadata plus canonical `sourcePeerId`; the browser's explicit Add action performs the existing HJ Web database write.
+- Pagination is bounded to 100 messages and uses Telegram message IDs. Audio, Video, PDF and EPUB metadata is returned without downloading the media.
+
+Immutable playback identity:
+- New imports store `telegram_source_peer_id` + `telegram_message_id`; the original user-entered link is retained separately as `telegram_source_channel`.
+- GET/HEAD media lookup uses the exact peer ID and message ID, not a message ID alone.
+- Protected media tickets are cryptographically bound to the source peer ID as well as media kind, message ID, user and user-agent.
+- Source-pinned media uses MTProto `getMessages({ ids })` and `iterDownload`, including HEAD and single byte-range handling.
+- Legacy rows without source peer IDs continue to use the existing indexed Bot API route. The Worker never silently falls back to message-ID-only lookup when a source peer ID is present.
+
+MTProto Worker secrets (configure only during approved pre-production):
+```
+TELEGRAM_API_ID
+TELEGRAM_API_HASH
+TELEGRAM_SESSION
+```
+
+The Worker uses the pinned `teleproto@1.229.0` package and `nodejs_compat`. Credentials and session strings must be configured as Cloudflare Worker secrets; never commit them. Live session authorization and real channel playback remain unverified until the final pre-production gate. Source-pinned media currently streams directly from MTProto; Phase 4 adds R2 on-demand caching.
