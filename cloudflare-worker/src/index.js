@@ -1,3 +1,4 @@
+import { scanTelegramChannel } from "./mtproto-channel.js";
 import {
   MEDIA_CACHE_PREFIX,
   MEDIA_TICKET_TTL_MS,
@@ -3262,18 +3263,50 @@ async function handleTelegramChannelScan(request, env) {
   if (!Number.isSafeInteger(offsetId) || offsetId < 0) {
     return jsonResponse({ error: "INVALID_TELEGRAM_SCAN_CURSOR" }, 400, origin, env);
   }
+  const type = String(url.searchParams.get("type") || "audio").toLowerCase();
+  if (!["audio", "video", "document"].includes(type)) {
+    return jsonResponse({ error: "INVALID_TELEGRAM_MEDIA_TYPE" }, 400, origin, env);
+  }
 
-  // This route is intentionally isolated from /telegram/messages (the indexed-media
-  // compatibility route). Live channel history requires the Phase 2 authorized
-  // MTProto runtime, which has not yet passed its session/handshake gate.
-  return jsonResponse({
-    error: "MTPROTO_CHANNEL_SCAN_NOT_READY",
-    detail: "The channel source was accepted, but live MTProto channel scanning is not enabled until the authorized-session runtime gate is verified.",
-    source,
-    limit,
-    offsetId: offsetId || null,
-    liveScanVerified: false,
-  }, 503, origin, env);
+  try {
+    const page = await scanTelegramChannel({
+      env,
+      source,
+      type,
+      limit,
+      offsetId,
+    });
+    const response = jsonResponse({
+      messages: page.messages,
+      sourcePeerId: page.sourcePeerId,
+      nextOffsetId: page.nextOffsetId,
+      hasMore: page.hasMore,
+      scannedCount: page.scannedCount,
+      liveScanVerified: true,
+    }, 200, origin, env);
+    response.headers.set("X-HJ-Telegram-Next-Offset", page.nextOffsetId ? String(page.nextOffsetId) : "");
+    response.headers.set("X-HJ-Telegram-Has-More", page.hasMore ? "true" : "false");
+    return response;
+  } catch (error) {
+    const code = String(error?.code || "");
+    const status = code === "INVALID_TELEGRAM_CHANNEL_SOURCE" ? 400
+      : code === "TELEGRAM_INVITE_LINK_REQUIRES_JOINED_CHANNEL" ? 403
+      : code === "MTPROTO_SESSION_NOT_AUTHORIZED" || code === "MTPROTO_CONFIG_MISSING" ? 503
+      : code === "TELEGRAM_CHANNEL_PEER_ID_UNAVAILABLE" ? 422
+      : 502;
+    const safeErrors = {
+      MTPROTO_CONFIG_MISSING: "Telegram MTProto API credentials and authorized session are not configured.",
+      MTPROTO_SESSION_NOT_AUTHORIZED: "The saved Telegram session is not authorized. Complete the Telegram session setup.",
+      TELEGRAM_INVITE_LINK_REQUIRES_JOINED_CHANNEL: "The Telegram account must already be a member of this private channel. Use its private channel link after joining.",
+      TELEGRAM_CHANNEL_PEER_ID_UNAVAILABLE: "Telegram did not return a stable channel ID; this scan cannot be imported safely.",
+      INVALID_TELEGRAM_CHANNEL_SOURCE: "The Telegram channel link or username is invalid.",
+    };
+    return jsonResponse({
+      error: code || "TELEGRAM_SCAN_FAILED",
+      detail: safeErrors[code] || "Telegram channel scan failed. Check channel access and retry.",
+      liveScanVerified: false,
+    }, status, origin, env);
+  }
 }
 
 async function handleTelegramStatus(
