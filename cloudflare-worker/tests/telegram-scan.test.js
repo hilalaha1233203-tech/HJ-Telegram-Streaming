@@ -27,8 +27,8 @@ describe("Telegram channel source mapping", () => {
 
 describe("Telegram scan metadata", () => {
   it("normalizes message metadata and ignores invalid IDs", () => {
-    expect(normalizeTelegramScanMessage({ id: 9, message: "Episode", date: 1, sourcePeerId: "-100123456" })).toMatchObject({
-      messageId: 9, caption: "Episode", date: new Date(1000).toISOString(), sourcePeerId: "-100123456",
+    expect(normalizeTelegramScanMessage({ id: 9, message: "Episode", date: 1, sourcePeerId: "-100123456", sourceAccessHash: "987654" })).toMatchObject({
+      messageId: 9, caption: "Episode", date: new Date(1000).toISOString(), sourcePeerId: "-100123456", sourceAccessHash: "987654",
     });
     expect(normalizeTelegramScanMessage({ id: 0 })).toBeNull();
   });
@@ -47,7 +47,7 @@ describe("MTProto channel scan adapter", () => {
     const client = {
       async getEntity(source) {
         calls.push(["getEntity", source]);
-        return { id: 123456 };
+        return { id: 123456, accessHash: 987654n };
       },
       async getMessages(entity, params) {
         calls.push(["getMessages", entity.id, params]);
@@ -80,10 +80,12 @@ describe("MTProto channel scan adapter", () => {
     expect(calls[0]).toEqual(["getEntity", "@hjstories"]);
     expect(calls[1]).toEqual(["getMessages", 123456, { limit: 50 }]);
     expect(page.sourcePeerId).toBe("-100123456");
+    expect(page.sourceAccessHash).toBe("987654");
     expect(page.messages).toHaveLength(1);
     expect(page.messages[0]).toMatchObject({
       messageId: 40,
       sourcePeerId: "-100123456",
+      sourceAccessHash: "987654",
       fileName: "episode-40.mp3",
       mimeType: "audio/mpeg",
       size: 1024,
@@ -108,3 +110,25 @@ describe("MTProto channel scan adapter", () => {
     })).rejects.toMatchObject({ code: "TELEGRAM_INVITE_LINK_REQUIRES_JOINED_CHANNEL" });
   });
 });
+
+  it("resolves a message using the stored channel peer and account-scoped access hash", async () => {
+    const { resolveTelegramSourceMessage } = await import("../src/mtproto-channel.js");
+    let requestedPeer;
+    const message = { id: 77, file: { size: 32 }, media: { document: { size: 32 } } };
+    const client = {
+      async getMessages(peer, params) {
+        requestedPeer = peer;
+        expect(params).toEqual({ ids: [77] });
+        return [message];
+      },
+    };
+    const result = await resolveTelegramSourceMessage({
+      sourcePeerId: "-100123456",
+      sourceAccessHash: "987654",
+      messageId: 77,
+      clientOverride: client,
+    });
+    expect(String(requestedPeer.channelId)).toBe("123456");
+    expect(String(requestedPeer.accessHash)).toBe("987654");
+    expect(result.message).toBe(message);
+  });
