@@ -2438,6 +2438,9 @@ async function handleChunkedMedia(
 }
 
 async function streamSourcePinnedMedia(request, env, kind, messageId, sourcePeerId, sourceAccessHash, origin) {
+  if (!/^-?\\d+$/.test(String(sourceAccessHash || '')) || String(sourceAccessHash) === '0') {
+    return mediaError(422, "TELEGRAM_SOURCE_ACCESS_HASH_MISSING", origin, env, "The original channel access mapping is missing. Re-scan and re-import this item before playback.");
+  }
   let resolved;
   try {
     resolved = await resolveTelegramSourceMessage({
