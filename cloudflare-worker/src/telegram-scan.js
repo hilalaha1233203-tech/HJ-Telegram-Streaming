@@ -1,0 +1,64 @@
+const USERNAME_RE = /^@?([a-zA-Z][a-zA-Z0-9_]{3,})$/;
+
+export function normalizeTelegramChannelSource(value) {
+  const source = String(value || "").trim();
+  if (!source || source.length > 255) return null;
+
+  const username = source.match(USERNAME_RE);
+  if (username) return { kind: "username", value: "@" + username[1].toLowerCase() };
+
+  let url;
+  try {
+    url = new URL(source);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:" || !["t.me", "www.t.me"].includes(url.hostname.toLowerCase())) return null;
+  const path = url.pathname.replace(/^\/+|\/+$/g, "");
+  if (/^[a-zA-Z][a-zA-Z0-9_]{3,}$/.test(path)) {
+    return { kind: "username", value: "@" + path.toLowerCase() };
+  }
+  const privateChannel = path.match(/^c\/(\d+)(?:\/\d+)?$/);
+  if (privateChannel) return { kind: "private_channel", value: "-100" + privateChannel[1] };
+  const invite = path.match(/^\+([A-Za-z0-9_-]+)$/);
+  if (invite) return { kind: "invite", value: invite[1] };
+  return null;
+}
+
+export function normalizeTelegramScanMessage(message = {}) {
+  const media = message.media || message.document || message.audio || message.video || {};
+  const attributes = Array.isArray(media.attributes) ? media.attributes : [];
+  const filename = attributes.find((item) => item?.fileName || item?.file_name);
+  const audio = attributes.find((item) => item?.title || item?.performer);
+  const video = attributes.find((item) => item?.w || item?.h || item?.width || item?.height);
+  const id = Number(message.id ?? message.messageId);
+  if (!Number.isSafeInteger(id) || id <= 0) return null;
+  return {
+    messageId: id,
+    fileName: String(message.fileName || filename?.fileName || filename?.file_name || ""),
+    mimeType: String(message.mimeType || media.mimeType || media.mime_type || ""),
+    size: Number(message.size || media.size || media.fileSize || media.file_size || 0),
+    duration: Number(message.duration || audio?.duration || video?.duration || 0),
+    width: Number(message.width || video?.w || video?.width || 0),
+    height: Number(message.height || video?.h || video?.height || 0),
+    date: message.date ? new Date(Number(message.date) * 1000).toISOString() : null,
+    caption: String(message.caption || message.message || ""),
+    audioTitle: String(message.audioTitle || audio?.title || ""),
+    performer: String(message.performer || audio?.performer || ""),
+  };
+}
+
+export function buildTelegramScanPage(messages, limit = 100) {
+  const safeLimit = Number.isSafeInteger(Number(limit)) ? Math.min(100, Math.max(1, Number(limit))) : 100;
+  const seen = new Set();
+  const normalized = [];
+  for (const raw of Array.isArray(messages) ? messages : []) {
+    const item = normalizeTelegramScanMessage(raw);
+    if (!item || seen.has(item.messageId)) continue;
+    seen.add(item.messageId);
+    normalized.push(item);
+    if (normalized.length >= safeLimit) break;
+  }
+  const nextOffsetId = normalized.length ? Math.min(...normalized.map((item) => item.messageId)) : null;
+  return { messages: normalized, nextOffsetId, hasMore: normalized.length === safeLimit };
+}
