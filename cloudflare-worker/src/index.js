@@ -443,6 +443,42 @@ function isProtectedPolicy(row) {
 }
 
 async function lookupMediaPolicy(env, kind, messageId, sourcePeerId = '') {
+  if (kind === "document" && sourcePeerId) {
+    try {
+      const volumeParams = new URLSearchParams({
+        select: "id,access_type,available,volumes,telegram_message_id,telegram_source_peer_id",
+        volumes: "cs." + JSON.stringify([{
+          telegramMessageId: Number(messageId),
+          telegramSourcePeerId: String(sourcePeerId),
+        }]),
+        limit: "1",
+      });
+      const volumeRows = await supabaseJson(
+        env,
+        "/rest/v1/books?" + volumeParams.toString(),
+        publicKey(env)
+      );
+      if (Array.isArray(volumeRows) && volumeRows[0]) {
+        return { row: volumeRows[0], error: null };
+      }
+
+      const topLevelParams = new URLSearchParams({
+        select: "id,access_type,available,telegram_message_id,telegram_source_peer_id",
+        telegram_message_id: "eq." + String(messageId),
+        telegram_source_peer_id: "eq." + String(sourcePeerId),
+        limit: "1",
+      });
+      const topLevelRows = await supabaseJson(
+        env,
+        "/rest/v1/books?" + topLevelParams.toString(),
+        publicKey(env)
+      );
+      return { row: Array.isArray(topLevelRows) ? topLevelRows[0] || null : null, error: null };
+    } catch (error) {
+      return { row: null, error };
+    }
+  }
+
   const table =
     kind === "audio"
       ? "episodes"
