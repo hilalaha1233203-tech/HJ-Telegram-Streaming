@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildTelegramScanPage, normalizeTelegramChannelSource, normalizeTelegramScanMessage } from "../src/telegram-scan.js";
+import { buildTelegramScanPage, normalizeTelegramChannelSource, normalizeTelegramPeerId, normalizeTelegramScanMessage } from "../src/telegram-scan.js";
 
 describe("Telegram channel source mapping", () => {
   it("normalizes public usernames and links to a stable key", () => {
@@ -12,6 +12,12 @@ describe("Telegram channel source mapping", () => {
     expect(normalizeTelegramChannelSource("https://t.me/+AbCd_123")).toEqual({ kind: "invite", value: "AbCd_123" });
   });
 
+  it("normalizes canonical Telegram channel peer IDs and rejects mutable usernames as IDs", () => {
+    expect(normalizeTelegramPeerId("-100123456")).toBe("-100123456");
+    expect(normalizeTelegramPeerId("@HJStories")).toBeNull();
+    expect(normalizeTelegramPeerId("123456")).toBeNull();
+  });
+
   it("rejects arbitrary hosts and malformed values", () => {
     expect(normalizeTelegramChannelSource("https://example.com/channel")).toBeNull();
     expect(normalizeTelegramChannelSource("")).toBeNull();
@@ -20,8 +26,8 @@ describe("Telegram channel source mapping", () => {
 
 describe("Telegram scan metadata", () => {
   it("normalizes message metadata and ignores invalid IDs", () => {
-    expect(normalizeTelegramScanMessage({ id: 9, message: "Episode", date: 1 })).toMatchObject({
-      messageId: 9, caption: "Episode", date: new Date(1000).toISOString(),
+    expect(normalizeTelegramScanMessage({ id: 9, message: "Episode", date: 1, sourcePeerId: "-100123456" })).toMatchObject({
+      messageId: 9, caption: "Episode", date: new Date(1000).toISOString(), sourcePeerId: "-100123456",
     });
     expect(normalizeTelegramScanMessage({ id: 0 })).toBeNull();
   });
