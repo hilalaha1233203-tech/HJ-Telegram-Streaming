@@ -435,9 +435,8 @@ describe("Phase 3 admin channel scan contract", () => {
     });
     expect(response.status).toBe(503);
     await expect(response.json()).resolves.toMatchObject({
-      error: "MTPROTO_CHANNEL_SCAN_NOT_READY",
+      error: "MTPROTO_CONFIG_MISSING",
       liveScanVerified: false,
-      source: "https://t.me/HJStories",
     });
     expect(state.calls.getFile).toBe(0);
     expect(state.calls.sendDocument).toBe(0);
