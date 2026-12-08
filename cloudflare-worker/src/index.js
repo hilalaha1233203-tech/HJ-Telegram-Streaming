@@ -2404,7 +2404,7 @@ async function handleMedia(
   const requestedSourcePeerId = String(mediaUrl.searchParams.get("source_peer_id") || "").trim();
   const legacySource = String(mediaUrl.searchParams.get("source") || "").trim();
   if (requestedSourcePeerId || legacySource) {
-    if (requestedSourcePeerId && !/^-100\\d+$/.test(requestedSourcePeerId)) {
+    if (requestedSourcePeerId && !/^-100\d+$/.test(requestedSourcePeerId)) {
       return mediaError(400, "INVALID_TELEGRAM_SOURCE_PEER_ID", origin, env);
     }
     return mediaError(
@@ -2672,7 +2672,7 @@ async function handleMediaTicket(
   const sourcePeerId = String(url.searchParams.get("source_peer_id") || "").trim();
   const legacySource = String(url.searchParams.get("source") || "").trim();
   if (sourcePeerId || legacySource) {
-    if (sourcePeerId && !/^-100\\d+$/.test(sourcePeerId)) {
+    if (sourcePeerId && !/^-100\d+$/.test(sourcePeerId)) {
       return jsonResponse({ error: "INVALID_TELEGRAM_SOURCE_PEER_ID" }, 400, request.headers.get("origin") || "", env);
     }
     return jsonResponse({
@@ -3251,7 +3251,7 @@ async function handleTelegramChannelScan(request, env) {
   const url = new URL(request.url);
   const source = String(url.searchParams.get("source") || "").trim();
   const validUsername = /^@?[a-zA-Z][a-zA-Z0-9_]{3,}$/.test(source);
-  const validTelegramLink = /^https?:\/\/t\.me\/(?:\+?[A-Za-z0-9_-]+|c\/[0-9]+(?:\/[0-9]+)?)$/i.test(source);
+  const validTelegramLink = /^https:\/\/(?:www\.)?t\.me\/(?:[a-zA-Z][a-zA-Z0-9_]{3,}|\+?[A-Za-z0-9_-]+|c\/[0-9]+(?:\/[0-9]+)?)$/i.test(source);
   if (!source || source.length > 255 || (!validUsername && !validTelegramLink)) {
     return jsonResponse({ error: "INVALID_TELEGRAM_CHANNEL_SOURCE" }, 400, origin, env);
   }
