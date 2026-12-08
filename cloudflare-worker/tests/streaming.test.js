@@ -446,6 +446,7 @@ describe("Phase 3 admin channel scan contract", () => {
 describe("Phase 3 channel-pinned playback guard", () => {
   it("uses the original source peer and refuses to fall back to message-ID-only playback", async () => {
     state.media.get("audio:101").policy.telegram_source_peer_id = "-100123456";
+    state.media.get("audio:101").policy.telegram_source_access_hash = "987654";
     const response = await request("/audio/message/101?source_peer_id=-100123456", {
       headers: { Origin: ORIGIN },
     });
@@ -470,6 +471,7 @@ describe("Phase 3 channel-pinned playback guard", () => {
   it("binds protected source-pinned tickets to the original Telegram peer ID", async () => {
     state.media.get("audio:101").policy.telegram_source_peer_id = "-100123456";
     state.media.get("audio:101").policy.access_type = "premium";
+    state.media.get("audio:101").policy.telegram_source_access_hash = "987654";
     const response = await request("/media-ticket/audio/message/101?source_peer_id=-100123456", {
       headers: { Origin: ORIGIN, Authorization: "Bearer admin", "User-Agent": "HJ-Test/1.0" },
     });
