@@ -2417,24 +2417,16 @@ async function handleMedia(
   const mediaUrl = new URL(request.url);
   const requestedSourcePeerId = String(mediaUrl.searchParams.get("source_peer_id") || "").trim();
   const legacySource = String(mediaUrl.searchParams.get("source") || "").trim();
-  if (requestedSourcePeerId || legacySource) {
-    if (requestedSourcePeerId && !/^-100\d+$/.test(requestedSourcePeerId)) {
-      return mediaError(400, "INVALID_TELEGRAM_SOURCE_PEER_ID", origin, env);
-    }
-    return mediaError(
-      503,
-      "MTPROTO_SOURCE_MAPPING_NOT_READY",
-      origin,
-      env,
-      "This episode is pinned to its original Telegram channel. Source-aware MTProto playback is not enabled until the authorized-session runtime gate is verified."
-    );
+  if (legacySource || (requestedSourcePeerId && !/^-100\d+$/.test(requestedSourcePeerId))) {
+    return mediaError(400, "INVALID_TELEGRAM_SOURCE_PEER_ID", origin, env);
   }
 
   const access = await inspectMediaAccess(
     env,
     request,
     kind,
-    parsedMessageId
+    parsedMessageId,
+    requestedSourcePeerId
   );
 
   if (!access.ok) {
@@ -2466,6 +2458,10 @@ async function handleMedia(
       origin,
       env
     );
+  }
+
+  if (requestedSourcePeerId) {
+    return streamSourcePinnedMedia(request, env, kind, parsedMessageId, requestedSourcePeerId, origin);
   }
 
   try {
@@ -2685,14 +2681,8 @@ async function handleMediaTicket(
 
   const sourcePeerId = String(url.searchParams.get("source_peer_id") || "").trim();
   const legacySource = String(url.searchParams.get("source") || "").trim();
-  if (sourcePeerId || legacySource) {
-    if (sourcePeerId && !/^-100\d+$/.test(sourcePeerId)) {
-      return jsonResponse({ error: "INVALID_TELEGRAM_SOURCE_PEER_ID" }, 400, request.headers.get("origin") || "", env);
-    }
-    return jsonResponse({
-      error: "MTPROTO_SOURCE_MAPPING_NOT_READY",
-      detail: "Source-pinned protected playback is blocked until channel-aware policy lookup and MTProto media resolution are verified.",
-    }, 503, request.headers.get("origin") || "", env);
+  if (legacySource || (sourcePeerId && !/^-100\d+$/.test(sourcePeerId))) {
+    return jsonResponse({ error: "INVALID_TELEGRAM_SOURCE_PEER_ID" }, 400, request.headers.get("origin") || "", env);
   }
 
   if (
@@ -2715,7 +2705,8 @@ async function handleMediaTicket(
         env,
         request,
         type,
-        messageId
+        messageId,
+        sourcePeerId
       );
 
     if (!access.ok) {
@@ -2764,7 +2755,8 @@ async function handleMediaTicket(
         type,
         messageId,
         userId,
-        request.headers.get("user-agent") || ""
+        request.headers.get("user-agent") || "",
+        sourcePeerId
       );
 
     const mediaUrl =
@@ -2776,7 +2768,8 @@ async function handleMediaTicket(
         request.url
       ).toString() +
       "?ticket=" +
-      encodeURIComponent(token);
+      encodeURIComponent(token) +
+      (sourcePeerId ? "&source_peer_id=" + encodeURIComponent(sourcePeerId) : "");
 
     const headers = new Headers({
       "Content-Type":
