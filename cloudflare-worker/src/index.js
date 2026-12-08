@@ -450,7 +450,6 @@ async function lookupMediaPolicy(env, kind, messageId, sourcePeerId = '') {
         volumes: "cs." + JSON.stringify([{
           telegramMessageId: Number(messageId),
           telegramSourcePeerId: String(sourcePeerId),
-          telegramSourceAccessHash: String(sourceAccessHash),
         }]),
         limit: "1",
       });
@@ -460,7 +459,15 @@ async function lookupMediaPolicy(env, kind, messageId, sourcePeerId = '') {
         publicKey(env)
       );
       if (Array.isArray(volumeRows) && volumeRows[0]) {
-        return { row: volumeRows[0], error: null };
+        const bookRow = volumeRows[0];
+        const matchedVolume = (Array.isArray(bookRow.volumes) ? bookRow.volumes : []).find((volume) =>
+          Number(volume?.telegramMessageId) === Number(messageId) &&
+          String(volume?.telegramSourcePeerId || '') === String(sourcePeerId)
+        );
+        return {
+          row: { ...bookRow, telegram_source_access_hash: String(matchedVolume?.telegramSourceAccessHash || '') },
+          error: null,
+        };
       }
 
       const topLevelParams = new URLSearchParams({
@@ -746,7 +753,7 @@ async function sha256Hex(value) {
   ).join("");
 }
 
-async function createMediaTicket(env, kind, messageId, userId, userAgent, sourcePeerId = '', sourceAccessHash = '') {
+async function createMediaTicket(env, kind, messageId, userId, userAgent, sourcePeerId = '') {
   const secret = envString(env, "MEDIA_TICKET_SECRET");
   if (!secret) throw new Error("MEDIA_TICKET_SECRET is not configured.");
 
@@ -755,7 +762,6 @@ async function createMediaTicket(env, kind, messageId, userId, userAgent, source
       kind,
       messageId: Number(messageId),
       sourcePeerId: String(sourcePeerId || ''),
-      sourceAccessHash: String(sourceAccessHash || ''),
       userId: String(userId),
       ua: await sha256Base64Url(String(userAgent || "")),
       exp: Date.now() + MEDIA_TICKET_TTL_MS,
@@ -773,8 +779,7 @@ async function verifyMediaTicket(
   kind,
   messageId,
   userAgent,
-  sourcePeerId = '',
-  sourceAccessHash = ''
+  sourcePeerId = ''
 ) {
   const secret = envString(env, "MEDIA_TICKET_SECRET");
   if (!secret || !token) return null;
@@ -795,7 +800,6 @@ async function verifyMediaTicket(
       value.kind !== kind ||
       Number(value.messageId) !== Number(messageId) ||
       String(value.sourcePeerId || '') !== String(sourcePeerId || '') ||
-      String(value.sourceAccessHash || '') !== String(sourceAccessHash || '') ||
       !value.userId ||
       Number(value.exp) <= Date.now()
     ) {
@@ -813,7 +817,7 @@ async function verifyMediaTicket(
   }
 }
 
-async function inspectMediaAccess(env, request, kind, messageId, sourcePeerId = '', sourceAccessHash = '') {
+async function inspectMediaAccess(env, request, kind, messageId, sourcePeerId = '') {
   const ticket = String(
     new URL(request.url).searchParams.get("ticket") || ""
   ).trim();
@@ -824,8 +828,7 @@ async function inspectMediaAccess(env, request, kind, messageId, sourcePeerId = 
     kind,
     messageId,
     request.headers.get("user-agent") || "",
-    sourcePeerId,
-    sourceAccessHash
+    sourcePeerId
   );
 
   if (ticketUser) {
@@ -2584,9 +2587,8 @@ async function handleMedia(
 
   const mediaUrl = new URL(request.url);
   const requestedSourcePeerId = String(mediaUrl.searchParams.get("source_peer_id") || "").trim();
-  const requestedSourceAccessHash = String(mediaUrl.searchParams.get("source_access_hash") || "").trim();
   const legacySource = String(mediaUrl.searchParams.get("source") || "").trim();
-  if (legacySource || (requestedSourcePeerId && (!/^-100\d+$/.test(requestedSourcePeerId) || !/^-?\d+$/.test(requestedSourceAccessHash) || requestedSourceAccessHash === "0")) || (!requestedSourcePeerId && requestedSourceAccessHash)) {
+  if (legacySource || (requestedSourcePeerId && !/^-100\d+$/.test(requestedSourcePeerId))) {
     return mediaError(400, "INVALID_TELEGRAM_SOURCE_PEER_ID", origin, env);
   }
 
@@ -2595,8 +2597,7 @@ async function handleMedia(
     request,
     kind,
     parsedMessageId,
-    requestedSourcePeerId,
-    requestedSourceAccessHash
+    requestedSourcePeerId
   );
 
   if (!access.ok) {
@@ -2631,7 +2632,7 @@ async function handleMedia(
   }
 
   if (requestedSourcePeerId) {
-    return streamSourcePinnedMedia(request, env, kind, parsedMessageId, requestedSourcePeerId, requestedSourceAccessHash, origin);
+    return streamSourcePinnedMedia(request, env, kind, parsedMessageId, requestedSourcePeerId, String(access.row?.telegram_source_access_hash || ''), origin);
   }
 
   try {
@@ -2850,9 +2851,8 @@ async function handleMediaTicket(
   );
 
   const sourcePeerId = String(url.searchParams.get("source_peer_id") || "").trim();
-  const sourceAccessHash = String(url.searchParams.get("source_access_hash") || "").trim();
   const legacySource = String(url.searchParams.get("source") || "").trim();
-  if (legacySource || (sourcePeerId && (!/^-100\d+$/.test(sourcePeerId) || !/^-?\d+$/.test(sourceAccessHash) || sourceAccessHash === "0")) || (!sourcePeerId && sourceAccessHash)) {
+  if (legacySource || (sourcePeerId && !/^-100\d+$/.test(sourcePeerId))) {
     return jsonResponse({ error: "INVALID_TELEGRAM_SOURCE_PEER_ID" }, 400, request.headers.get("origin") || "", env);
   }
 
@@ -2877,8 +2877,7 @@ async function handleMediaTicket(
         request,
         type,
         messageId,
-        sourcePeerId,
-        sourceAccessHash
+        sourcePeerId
       );
 
     if (!access.ok) {
@@ -2928,8 +2927,7 @@ async function handleMediaTicket(
         messageId,
         userId,
         request.headers.get("user-agent") || "",
-        sourcePeerId,
-        sourceAccessHash
+        sourcePeerId
       );
 
     const mediaUrl =
@@ -2942,7 +2940,7 @@ async function handleMediaTicket(
       ).toString() +
       "?ticket=" +
       encodeURIComponent(token) +
-      (sourcePeerId ? "&source_peer_id=" + encodeURIComponent(sourcePeerId) + "&source_access_hash=" + encodeURIComponent(sourceAccessHash) : "");
+      (sourcePeerId ? "&source_peer_id=" + encodeURIComponent(sourcePeerId) : "");
 
     const headers = new Headers({
       "Content-Type":
