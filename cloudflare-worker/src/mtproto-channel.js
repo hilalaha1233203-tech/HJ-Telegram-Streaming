@@ -149,7 +149,7 @@ export async function scanTelegramChannel({ env, source, type = "audio", limit =
     }));
   }
 
-  const page = buildTelegramScanPage(filtered, safeLimit, (Array.isArray(telegramMessages) ? telegramMessages.length : 0) >= safeLimit);
+  const page = buildTelegramScanPage(filtered, safeLimit, (Array.isArray(telegramMessages) ? telegramMessages.length : 0) >= safeLimit, telegramMessages);
   return {
     ...page,
     sourcePeerId,
