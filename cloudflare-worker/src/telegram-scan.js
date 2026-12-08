@@ -58,7 +58,7 @@ export function normalizeTelegramScanMessage(message = {}) {
   };
 }
 
-export function buildTelegramScanPage(messages, limit = 100, hasMoreOverride = null) {
+export function buildTelegramScanPage(messages, limit = 100, hasMoreOverride = null, cursorMessages = messages) {
   const safeLimit = Number.isSafeInteger(Number(limit)) ? Math.min(100, Math.max(1, Number(limit))) : 100;
   const seen = new Set();
   const normalized = [];
@@ -70,7 +70,8 @@ export function buildTelegramScanPage(messages, limit = 100, hasMoreOverride = n
     normalized.push(item);
     if (normalized.length >= safeLimit) break;
   }
-  const cursorIds = rawMessages.map((item) => Number(item?.id ?? item?.messageId)).filter((id) => Number.isSafeInteger(id) && id > 0);
+  const cursorSource = Array.isArray(cursorMessages) ? cursorMessages : rawMessages;
+  const cursorIds = cursorSource.map((item) => Number(item?.id ?? item?.messageId)).filter((id) => Number.isSafeInteger(id) && id > 0);
   const nextOffsetId = cursorIds.length ? Math.min(...cursorIds) : null;
   const hasMore = typeof hasMoreOverride === 'boolean' ? hasMoreOverride : rawMessages.length >= safeLimit;
   return { messages: normalized, nextOffsetId, hasMore };
