@@ -260,7 +260,7 @@ async function fakeFetch(input, options = {}) {
       )?.[1];
 
       if (!item) return json([]);
-      const sourcePeerId = url.searchParams.get("telegram_source_peer_id")?.replace(/^eq\\./, "");
+      const sourcePeerId = url.searchParams.get("telegram_source_peer_id")?.replace(/^eq\./, "");
       if (sourcePeerId && String(item.policy.telegram_source_peer_id || "") !== sourcePeerId) return json([]);
       return json([item.policy]);
     }
@@ -445,16 +445,13 @@ describe("Phase 3 admin channel scan contract", () => {
 });
 
 describe("Phase 3 channel-pinned playback guard", () => {
-  it("fails closed for source-pinned media instead of using message-ID-only index rows", async () => {
+  it("uses the original source peer and refuses to fall back to message-ID-only playback", async () => {
+    state.media.get("audio:101").policy.telegram_source_peer_id = "-100123456";
     const response = await request("/audio/message/101?source_peer_id=-100123456", {
       headers: { Origin: ORIGIN },
     });
-    state.media.get("audio:101").policy.telegram_source_peer_id = "-100123456";
-    const retried = await request("/audio/message/101?source_peer_id=-100123456", {
-      headers: { Origin: ORIGIN },
-    });
-    expect(retried.status).toBe(503);
-    await expect(retried.json()).resolves.toMatchObject({
+    expect(response.status).toBe(503);
+    await expect(response.json()).resolves.toMatchObject({
       error: "MTPROTO_CONFIG_MISSING",
     });
     expect(state.calls.getFile).toBe(0);
