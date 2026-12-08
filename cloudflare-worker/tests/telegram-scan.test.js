@@ -14,6 +14,7 @@ describe("Telegram channel source mapping", () => {
 
   it("normalizes canonical Telegram channel peer IDs and rejects mutable usernames as IDs", () => {
     expect(normalizeTelegramPeerId("-100123456")).toBe("-100123456");
+    expect(normalizeTelegramPeerId("123456")).toBe("-100123456");
     expect(normalizeTelegramPeerId("@HJStories")).toBeNull();
     expect(normalizeTelegramPeerId("123456")).toBeNull();
   });
