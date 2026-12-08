@@ -1,4 +1,4 @@
-import { scanTelegramChannel } from "./mtproto-channel.js";
+import { resolveTelegramSourceMessage, scanTelegramChannel } from "./mtproto-channel.js";
 import {
   MEDIA_CACHE_PREFIX,
   MEDIA_TICKET_TTL_MS,
@@ -442,7 +442,7 @@ function isProtectedPolicy(row) {
   );
 }
 
-async function lookupMediaPolicy(env, kind, messageId) {
+async function lookupMediaPolicy(env, kind, messageId, sourcePeerId = '') {
   const table =
     kind === "audio"
       ? "episodes"
@@ -452,9 +452,9 @@ async function lookupMediaPolicy(env, kind, messageId) {
 
   const select =
     kind === "video"
-      ? "id,video_story_id,access_type,available,number"
+      ? "id,video_story_id,access_type,available,number,telegram_source_peer_id"
       : kind === "audio"
-        ? "id,story_id,access_type,available,episode_number,number"
+        ? "id,story_id,access_type,available,episode_number,number,telegram_source_peer_id"
         : "id,access_type";
 
   const params = new URLSearchParams({
@@ -462,6 +462,7 @@ async function lookupMediaPolicy(env, kind, messageId) {
     telegram_message_id: "eq." + String(messageId),
     limit: "1",
   });
+  if (sourcePeerId) params.set("telegram_source_peer_id", "eq." + String(sourcePeerId));
 
   try {
     const rows = await supabaseJson(
@@ -708,7 +709,7 @@ async function sha256Hex(value) {
   ).join("");
 }
 
-async function createMediaTicket(env, kind, messageId, userId, userAgent) {
+async function createMediaTicket(env, kind, messageId, userId, userAgent, sourcePeerId = '') {
   const secret = envString(env, "MEDIA_TICKET_SECRET");
   if (!secret) throw new Error("MEDIA_TICKET_SECRET is not configured.");
 
@@ -716,6 +717,7 @@ async function createMediaTicket(env, kind, messageId, userId, userAgent) {
     JSON.stringify({
       kind,
       messageId: Number(messageId),
+      sourcePeerId: String(sourcePeerId || ''),
       userId: String(userId),
       ua: await sha256Base64Url(String(userAgent || "")),
       exp: Date.now() + MEDIA_TICKET_TTL_MS,
@@ -732,7 +734,8 @@ async function verifyMediaTicket(
   token,
   kind,
   messageId,
-  userAgent
+  userAgent,
+  sourcePeerId = ''
 ) {
   const secret = envString(env, "MEDIA_TICKET_SECRET");
   if (!secret || !token) return null;
@@ -752,6 +755,7 @@ async function verifyMediaTicket(
     if (
       value.kind !== kind ||
       Number(value.messageId) !== Number(messageId) ||
+      String(value.sourcePeerId || '') !== String(sourcePeerId || '') ||
       !value.userId ||
       Number(value.exp) <= Date.now()
     ) {
@@ -769,7 +773,7 @@ async function verifyMediaTicket(
   }
 }
 
-async function inspectMediaAccess(env, request, kind, messageId) {
+async function inspectMediaAccess(env, request, kind, messageId, sourcePeerId = '') {
   const ticket = String(
     new URL(request.url).searchParams.get("ticket") || ""
   ).trim();
@@ -779,7 +783,8 @@ async function inspectMediaAccess(env, request, kind, messageId) {
     ticket,
     kind,
     messageId,
-    request.headers.get("user-agent") || ""
+    request.headers.get("user-agent") || "",
+    sourcePeerId
   );
 
   if (ticketUser) {
@@ -798,6 +803,13 @@ async function inspectMediaAccess(env, request, kind, messageId) {
       }
     }
 
+    if (sourcePeerId) {
+      const policyResult = await lookupMediaPolicy(env, kind, messageId, sourcePeerId);
+      if (policyResult.error || !policyResult.row || policyResult.row.available === false) {
+        return { ok: false, status: policyResult.error ? 503 : 404, error: "Source-pinned media policy could not be verified." };
+      }
+      return { ok: true, viaTicket: true, userId: ticketUser.userId, row: policyResult.row };
+    }
     return {
       ok: true,
       viaTicket: true,
@@ -808,7 +820,8 @@ async function inspectMediaAccess(env, request, kind, messageId) {
   const policyResult = await lookupMediaPolicy(
     env,
     kind,
-    messageId
+    messageId,
+    sourcePeerId
   );
   if (policyResult.error) {
     return {
