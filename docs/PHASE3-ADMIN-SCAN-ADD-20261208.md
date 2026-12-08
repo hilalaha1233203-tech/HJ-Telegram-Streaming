@@ -76,3 +76,6 @@ Admin auth; source validation; public/private source parsing; mock channel resol
 - Verify exact channel + message lookup, audio/video/document HEAD, GET, Range, and protected ticket playback on a real channel.
 - Private invite links are supported only after the Telegram account has joined the channel; otherwise use the private `t.me/c/...` link after joining.
 - Phase 4 will add R2 on-demand caching for source-pinned MTProto media. This Phase 3 path currently streams from MTProto directly and does not claim R2 cache coverage.
+
+- The scan adapter also captures Telegram's account-scoped channel access hash. The Admin Add action stores it in the private Supabase source-mapping columns / book-volume JSON. The public catalog strips it; browser playback sends only the peer ID.
+- The Worker loads the access hash server-side from the matching source-mapped row, builds `Api.InputPeerChannel`, then fetches the exact message. This avoids relying on a warm in-memory entity cache after Worker isolate restarts.
