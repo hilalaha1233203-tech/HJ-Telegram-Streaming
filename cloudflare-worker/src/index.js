@@ -2400,6 +2400,17 @@ async function handleMedia(
   const origin =
     request.headers.get("origin") || "";
 
+  const requestedSource = new URL(request.url).searchParams.get("source");
+  if (requestedSource) {
+    return mediaError(
+      503,
+      "MTPROTO_SOURCE_MAPPING_NOT_READY",
+      origin,
+      env,
+      "This episode is pinned to its original Telegram channel. Source-aware MTProto playback is not enabled until the authorized-session runtime gate is verified."
+    );
+  }
+
   const access = await inspectMediaAccess(
     env,
     request,
