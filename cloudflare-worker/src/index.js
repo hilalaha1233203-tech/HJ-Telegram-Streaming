@@ -446,10 +446,11 @@ async function lookupMediaPolicy(env, kind, messageId, sourcePeerId = '') {
   if (kind === "document" && sourcePeerId) {
     try {
       const volumeParams = new URLSearchParams({
-        select: "id,access_type,available,volumes,telegram_message_id,telegram_source_peer_id",
+        select: "id,access_type,available,volumes,telegram_message_id,telegram_source_peer_id,telegram_source_access_hash",
         volumes: "cs." + JSON.stringify([{
           telegramMessageId: Number(messageId),
           telegramSourcePeerId: String(sourcePeerId),
+          telegramSourceAccessHash: String(sourceAccessHash),
         }]),
         limit: "1",
       });
@@ -463,7 +464,7 @@ async function lookupMediaPolicy(env, kind, messageId, sourcePeerId = '') {
       }
 
       const topLevelParams = new URLSearchParams({
-        select: "id,access_type,available,telegram_message_id,telegram_source_peer_id",
+        select: "id,access_type,available,telegram_message_id,telegram_source_peer_id,telegram_source_access_hash",
         telegram_message_id: "eq." + String(messageId),
         telegram_source_peer_id: "eq." + String(sourcePeerId),
         limit: "1",
@@ -488,9 +489,9 @@ async function lookupMediaPolicy(env, kind, messageId, sourcePeerId = '') {
 
   const select =
     kind === "video"
-      ? "id,video_story_id,access_type,available,number,telegram_source_peer_id"
+      ? "id,video_story_id,access_type,available,number,telegram_source_peer_id,telegram_source_access_hash"
       : kind === "audio"
-        ? "id,story_id,access_type,available,episode_number,number,telegram_source_peer_id"
+        ? "id,story_id,access_type,available,episode_number,number,telegram_source_peer_id,telegram_source_access_hash"
         : "id,access_type";
 
   const params = new URLSearchParams({
@@ -745,7 +746,7 @@ async function sha256Hex(value) {
   ).join("");
 }
 
-async function createMediaTicket(env, kind, messageId, userId, userAgent, sourcePeerId = '') {
+async function createMediaTicket(env, kind, messageId, userId, userAgent, sourcePeerId = '', sourceAccessHash = '') {
   const secret = envString(env, "MEDIA_TICKET_SECRET");
   if (!secret) throw new Error("MEDIA_TICKET_SECRET is not configured.");
 
@@ -754,6 +755,7 @@ async function createMediaTicket(env, kind, messageId, userId, userAgent, source
       kind,
       messageId: Number(messageId),
       sourcePeerId: String(sourcePeerId || ''),
+      sourceAccessHash: String(sourceAccessHash || ''),
       userId: String(userId),
       ua: await sha256Base64Url(String(userAgent || "")),
       exp: Date.now() + MEDIA_TICKET_TTL_MS,
@@ -771,7 +773,8 @@ async function verifyMediaTicket(
   kind,
   messageId,
   userAgent,
-  sourcePeerId = ''
+  sourcePeerId = '',
+  sourceAccessHash = ''
 ) {
   const secret = envString(env, "MEDIA_TICKET_SECRET");
   if (!secret || !token) return null;
@@ -792,6 +795,7 @@ async function verifyMediaTicket(
       value.kind !== kind ||
       Number(value.messageId) !== Number(messageId) ||
       String(value.sourcePeerId || '') !== String(sourcePeerId || '') ||
+      String(value.sourceAccessHash || '') !== String(sourceAccessHash || '') ||
       !value.userId ||
       Number(value.exp) <= Date.now()
     ) {
@@ -809,7 +813,7 @@ async function verifyMediaTicket(
   }
 }
 
-async function inspectMediaAccess(env, request, kind, messageId, sourcePeerId = '') {
+async function inspectMediaAccess(env, request, kind, messageId, sourcePeerId = '', sourceAccessHash = '') {
   const ticket = String(
     new URL(request.url).searchParams.get("ticket") || ""
   ).trim();
@@ -820,7 +824,8 @@ async function inspectMediaAccess(env, request, kind, messageId, sourcePeerId = 
     kind,
     messageId,
     request.headers.get("user-agent") || "",
-    sourcePeerId
+    sourcePeerId,
+    sourceAccessHash
   );
 
   if (ticketUser) {
@@ -2429,12 +2434,13 @@ async function handleChunkedMedia(
   );
 }
 
-async function streamSourcePinnedMedia(request, env, kind, messageId, sourcePeerId, origin) {
+async function streamSourcePinnedMedia(request, env, kind, messageId, sourcePeerId, sourceAccessHash, origin) {
   let resolved;
   try {
     resolved = await resolveTelegramSourceMessage({
       env,
       sourcePeerId,
+      sourceAccessHash,
       messageId,
     });
   } catch (error) {
@@ -2578,8 +2584,9 @@ async function handleMedia(
 
   const mediaUrl = new URL(request.url);
   const requestedSourcePeerId = String(mediaUrl.searchParams.get("source_peer_id") || "").trim();
+  const requestedSourceAccessHash = String(mediaUrl.searchParams.get("source_access_hash") || "").trim();
   const legacySource = String(mediaUrl.searchParams.get("source") || "").trim();
-  if (legacySource || (requestedSourcePeerId && !/^-100\d+$/.test(requestedSourcePeerId))) {
+  if (legacySource || (requestedSourcePeerId && (!/^-100\d+$/.test(requestedSourcePeerId) || !/^-?\d+$/.test(requestedSourceAccessHash) || requestedSourceAccessHash === "0")) || (!requestedSourcePeerId && requestedSourceAccessHash)) {
     return mediaError(400, "INVALID_TELEGRAM_SOURCE_PEER_ID", origin, env);
   }
 
@@ -2588,7 +2595,8 @@ async function handleMedia(
     request,
     kind,
     parsedMessageId,
-    requestedSourcePeerId
+    requestedSourcePeerId,
+    requestedSourceAccessHash
   );
 
   if (!access.ok) {
@@ -2623,7 +2631,7 @@ async function handleMedia(
   }
 
   if (requestedSourcePeerId) {
-    return streamSourcePinnedMedia(request, env, kind, parsedMessageId, requestedSourcePeerId, origin);
+    return streamSourcePinnedMedia(request, env, kind, parsedMessageId, requestedSourcePeerId, requestedSourceAccessHash, origin);
   }
 
   try {
@@ -2842,8 +2850,9 @@ async function handleMediaTicket(
   );
 
   const sourcePeerId = String(url.searchParams.get("source_peer_id") || "").trim();
+  const sourceAccessHash = String(url.searchParams.get("source_access_hash") || "").trim();
   const legacySource = String(url.searchParams.get("source") || "").trim();
-  if (legacySource || (sourcePeerId && !/^-100\d+$/.test(sourcePeerId))) {
+  if (legacySource || (sourcePeerId && (!/^-100\d+$/.test(sourcePeerId) || !/^-?\d+$/.test(sourceAccessHash) || sourceAccessHash === "0")) || (!sourcePeerId && sourceAccessHash)) {
     return jsonResponse({ error: "INVALID_TELEGRAM_SOURCE_PEER_ID" }, 400, request.headers.get("origin") || "", env);
   }
 
@@ -2868,7 +2877,8 @@ async function handleMediaTicket(
         request,
         type,
         messageId,
-        sourcePeerId
+        sourcePeerId,
+        sourceAccessHash
       );
 
     if (!access.ok) {
@@ -2918,7 +2928,8 @@ async function handleMediaTicket(
         messageId,
         userId,
         request.headers.get("user-agent") || "",
-        sourcePeerId
+        sourcePeerId,
+        sourceAccessHash
       );
 
     const mediaUrl =
@@ -2931,7 +2942,7 @@ async function handleMediaTicket(
       ).toString() +
       "?ticket=" +
       encodeURIComponent(token) +
-      (sourcePeerId ? "&source_peer_id=" + encodeURIComponent(sourcePeerId) : "");
+      (sourcePeerId ? "&source_peer_id=" + encodeURIComponent(sourcePeerId) + "&source_access_hash=" + encodeURIComponent(sourceAccessHash) : "");
 
     const headers = new Headers({
       "Content-Type":
