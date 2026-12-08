@@ -400,6 +400,41 @@ beforeEach(async () => {
 
 describe("Phase 3 Cloudflare streaming worker", () => {
 
+describe("Phase 3 channel-pinned playback guard", () => {
+  it("fails closed for source-pinned media instead of using message-ID-only index rows", async () => {
+    const response = await request("/audio/message/101?source_peer_id=-100123456", {
+      headers: { Origin: ORIGIN },
+    });
+    expect(response.status).toBe(503);
+    await expect(response.json()).resolves.toMatchObject({
+      error: "MTPROTO_SOURCE_MAPPING_NOT_READY",
+    });
+    expect(state.calls.getFile).toBe(0);
+  });
+
+  it("rejects malformed source peer IDs before attempting media access", async () => {
+    const response = await request("/video/message/202?source_peer_id=202", {
+      headers: { Origin: ORIGIN },
+    });
+    expect(response.status).toBe(400);
+    await expect(response.json()).resolves.toMatchObject({
+      error: "INVALID_TELEGRAM_SOURCE_PEER_ID",
+    });
+    expect(state.calls.getFile).toBe(0);
+  });
+
+  it("does not mint a legacy message-only ticket for a source-pinned episode", async () => {
+    const response = await request("/media-ticket/audio/message/101?source_peer_id=-100123456", {
+      headers: { Origin: ORIGIN, Authorization: "Bearer admin" },
+    });
+    expect(response.status).toBe(503);
+    await expect(response.json()).resolves.toMatchObject({
+      error: "MTPROTO_SOURCE_MAPPING_NOT_READY",
+    });
+    expect(state.calls.getFile).toBe(0);
+  });
+});
+
   it("keeps legacy media-index lookup inside HJ Web Supabase only", async () => {
     const response = await request("/audio/message/101");
     expect(response.status).toBe(200);
