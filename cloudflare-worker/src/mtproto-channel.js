@@ -175,7 +175,7 @@ export async function resolveTelegramSourceMessage({ env, sourcePeerId, sourceAc
   const peerId = normalizeTelegramPeerId(sourcePeerId);
   const accessHash = String(sourceAccessHash || '').trim();
   const id = Number(messageId);
-  if (!peerId || !/^-?\\d+$/.test(accessHash) || accessHash === '0' || !Number.isSafeInteger(id) || id <= 0) {
+  if (!peerId || !/^-?\d+$/.test(accessHash) || accessHash === '0' || !Number.isSafeInteger(id) || id <= 0) {
     const error = new Error("Invalid Telegram source peer, access hash or message ID.");
     error.code = "INVALID_TELEGRAM_SOURCE_IDENTITY";
     throw error;
