@@ -400,6 +400,48 @@ beforeEach(async () => {
 
 describe("Phase 3 Cloudflare streaming worker", () => {
 
+describe("Phase 3 admin channel scan contract", () => {
+  it("rejects anonymous and non-admin channel scan requests", async () => {
+    const anonymous = await request("/telegram/scan?source=@HJStories");
+    expect(anonymous.status).toBe(401);
+    await expect(anonymous.json()).resolves.toMatchObject({ error: "UNAUTHORIZED" });
+
+    const nonAdmin = await request("/telegram/scan?source=@HJStories", {
+      headers: { Authorization: "Bearer regular-user" },
+    });
+    expect(nonAdmin.status).toBe(403);
+    await expect(nonAdmin.json()).resolves.toMatchObject({ error: "FORBIDDEN" });
+  });
+
+  it("validates channel sources and bounded cursors before the MTProto gate", async () => {
+    const invalidSource = await request("/telegram/scan?source=https://example.com/channel", {
+      headers: { Authorization: "Bearer admin" },
+    });
+    expect(invalidSource.status).toBe(400);
+    await expect(invalidSource.json()).resolves.toMatchObject({ error: "INVALID_TELEGRAM_CHANNEL_SOURCE" });
+
+    const invalidCursor = await request("/telegram/scan?source=https://t.me/HJStories&offset_id=-1", {
+      headers: { Authorization: "Bearer admin" },
+    });
+    expect(invalidCursor.status).toBe(400);
+    await expect(invalidCursor.json()).resolves.toMatchObject({ error: "INVALID_TELEGRAM_SCAN_CURSOR" });
+  });
+
+  it("returns an explicit MTProto readiness gate without querying or writing episode data", async () => {
+    const response = await request("/telegram/scan?source=https://t.me/HJStories&limit=100", {
+      headers: { Authorization: "Bearer admin" },
+    });
+    expect(response.status).toBe(503);
+    await expect(response.json()).resolves.toMatchObject({
+      error: "MTPROTO_CHANNEL_SCAN_NOT_READY",
+      liveScanVerified: false,
+      source: "https://t.me/HJStories",
+    });
+    expect(state.calls.getFile).toBe(0);
+    expect(state.calls.sendDocument).toBe(0);
+  });
+});
+
 describe("Phase 3 channel-pinned playback guard", () => {
   it("fails closed for source-pinned media instead of using message-ID-only index rows", async () => {
     const response = await request("/audio/message/101?source_peer_id=-100123456", {
