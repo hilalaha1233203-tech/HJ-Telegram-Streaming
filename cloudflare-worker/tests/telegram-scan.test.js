@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { buildTelegramScanPage, normalizeTelegramChannelSource, normalizeTelegramPeerId, normalizeTelegramScanMessage } from "../src/telegram-scan.js";
+import { scanTelegramChannel } from "../src/mtproto-channel.js";
 
 describe("Telegram channel source mapping", () => {
   it("normalizes public usernames and links to a stable key", () => {
@@ -38,5 +39,73 @@ describe("Telegram scan metadata", () => {
     expect(page.messages.map((item) => item.messageId)).toEqual([12, 11, 10]);
     expect(page.nextOffsetId).toBe(10);
     expect(page.hasMore).toBe(true);
+  });
+});
+
+describe("MTProto channel scan adapter", () => {
+  it("resolves a public channel to an immutable peer ID and returns metadata only", async () => {
+    const calls = [];
+    const client = {
+      async getEntity(source) {
+        calls.push(["getEntity", source]);
+        return { id: 123456 };
+      },
+      async getMessages(entity, params) {
+        calls.push(["getMessages", entity.id, params]);
+        return [{
+          id: 40,
+          date: new Date("2026-12-08T10:00:00Z"),
+          message: "Episode 40",
+          media: {
+            document: {
+              mimeType: "audio/mpeg",
+              size: 1024,
+              attributes: [
+                { className: "DocumentAttributeFilename", fileName: "episode-40.mp3" },
+                { className: "DocumentAttributeAudio", duration: 60, title: "Episode 40", performer: "HJ" },
+              ],
+            },
+          },
+        }];
+      },
+    };
+
+    const page = await scanTelegramChannel({
+      source: "https://t.me/HJStories",
+      type: "audio",
+      limit: 50,
+      offsetId: 0,
+      clientOverride: client,
+    });
+
+    expect(calls[0]).toEqual(["getEntity", "@hjstories"]);
+    expect(calls[1]).toEqual(["getMessages", 123456, { limit: 50 }]);
+    expect(page.sourcePeerId).toBe("-100123456");
+    expect(page.messages).toHaveLength(1);
+    expect(page.messages[0]).toMatchObject({
+      messageId: 40,
+      sourcePeerId: "-100123456",
+      fileName: "episode-40.mp3",
+      mimeType: "audio/mpeg",
+      size: 1024,
+      duration: 60,
+      audioTitle: "Episode 40",
+      performer: "HJ",
+    });
+    expect(JSON.stringify(page)).not.toContain("file_id");
+  });
+
+  it("continues pagination when a fetched Telegram page has no matching media", () => {
+    const page = buildTelegramScanPage([], 100, true);
+    expect(page.messages).toEqual([]);
+    expect(page.nextOffsetId).toBeNull();
+    expect(page.hasMore).toBe(true);
+  });
+
+  it("rejects invite links until the authorized account has joined and resolved the channel", async () => {
+    await expect(scanTelegramChannel({
+      source: "https://t.me/+inviteHash",
+      clientOverride: {},
+    })).rejects.toMatchObject({ code: "TELEGRAM_INVITE_LINK_REQUIRES_JOINED_CHANNEL" });
   });
 });
