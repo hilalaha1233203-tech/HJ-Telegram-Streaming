@@ -27,7 +27,7 @@ export function normalizeTelegramChannelSource(value) {
 
 export function normalizeTelegramPeerId(value) {
   const peerId = String(value ?? "").trim();
-  return /^-100\\d+$/.test(peerId) ? peerId : null;
+  return /^-100\d+$/.test(peerId) ? peerId : null;
 }
 
 export function normalizeTelegramScanMessage(message = {}) {
