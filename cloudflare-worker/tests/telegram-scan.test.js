@@ -17,7 +17,6 @@ describe("Telegram channel source mapping", () => {
     expect(normalizeTelegramPeerId("-100123456")).toBe("-100123456");
     expect(normalizeTelegramPeerId("123456")).toBe("-100123456");
     expect(normalizeTelegramPeerId("@HJStories")).toBeNull();
-    expect(normalizeTelegramPeerId("123456")).toBeNull();
   });
 
   it("rejects arbitrary hosts and malformed values", () => {
