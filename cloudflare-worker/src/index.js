@@ -2400,8 +2400,13 @@ async function handleMedia(
   const origin =
     request.headers.get("origin") || "";
 
-  const requestedSource = new URL(request.url).searchParams.get("source");
-  if (requestedSource) {
+  const mediaUrl = new URL(request.url);
+  const requestedSourcePeerId = String(mediaUrl.searchParams.get("source_peer_id") || "").trim();
+  const legacySource = String(mediaUrl.searchParams.get("source") || "").trim();
+  if (requestedSourcePeerId || legacySource) {
+    if (requestedSourcePeerId && !/^-100\\d+$/.test(requestedSourcePeerId)) {
+      return mediaError(400, "INVALID_TELEGRAM_SOURCE_PEER_ID", origin, env);
+    }
     return mediaError(
       503,
       "MTPROTO_SOURCE_MAPPING_NOT_READY",
@@ -2663,6 +2668,18 @@ async function handleMediaTicket(
   const messageId = parseMessageId(
     parts[3]
   );
+
+  const sourcePeerId = String(url.searchParams.get("source_peer_id") || "").trim();
+  const legacySource = String(url.searchParams.get("source") || "").trim();
+  if (sourcePeerId || legacySource) {
+    if (sourcePeerId && !/^-100\\d+$/.test(sourcePeerId)) {
+      return jsonResponse({ error: "INVALID_TELEGRAM_SOURCE_PEER_ID" }, 400, request.headers.get("origin") || "", env);
+    }
+    return jsonResponse({
+      error: "MTPROTO_SOURCE_MAPPING_NOT_READY",
+      detail: "Source-pinned protected playback is blocked until channel-aware policy lookup and MTProto media resolution are verified.",
+    }, 503, request.headers.get("origin") || "", env);
+  }
 
   if (
     parts.length !== 4 ||
