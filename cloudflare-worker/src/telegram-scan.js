@@ -33,6 +33,8 @@ export function normalizeTelegramScanMessage(message = {}) {
   const video = attributes.find((item) => item?.w || item?.h || item?.width || item?.height);
   const id = Number(message.id ?? message.messageId);
   if (!Number.isSafeInteger(id) || id <= 0) return null;
+  const timestamp = Number(message.date || 0);
+  const date = Number.isFinite(timestamp) && timestamp > 0 ? new Date(timestamp * 1000).toISOString() : null;
   return {
     messageId: id,
     fileName: String(message.fileName || filename?.fileName || filename?.file_name || ""),
@@ -41,7 +43,7 @@ export function normalizeTelegramScanMessage(message = {}) {
     duration: Number(message.duration || audio?.duration || video?.duration || 0),
     width: Number(message.width || video?.w || video?.width || 0),
     height: Number(message.height || video?.h || video?.height || 0),
-    date: message.date ? new Date(Number(message.date) * 1000).toISOString() : null,
+    date,
     caption: String(message.caption || message.message || ""),
     audioTitle: String(message.audioTitle || audio?.title || ""),
     performer: String(message.performer || audio?.performer || ""),
