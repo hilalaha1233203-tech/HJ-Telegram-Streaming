@@ -3472,13 +3472,14 @@ async function handleTelegramChannelScan(request, env) {
     const status = code === "INVALID_TELEGRAM_CHANNEL_SOURCE" ? 400
       : code === "TELEGRAM_INVITE_LINK_REQUIRES_JOINED_CHANNEL" ? 403
       : code === "MTPROTO_SESSION_NOT_AUTHORIZED" || code === "MTPROTO_CONFIG_MISSING" ? 503
-      : code === "TELEGRAM_CHANNEL_PEER_ID_UNAVAILABLE" ? 422
+      : code === "TELEGRAM_CHANNEL_PEER_ID_UNAVAILABLE" || code === "TELEGRAM_CHANNEL_ACCESS_HASH_UNAVAILABLE" ? 422
       : 502;
     const safeErrors = {
       MTPROTO_CONFIG_MISSING: "Telegram MTProto API credentials and authorized session are not configured.",
       MTPROTO_SESSION_NOT_AUTHORIZED: "The saved Telegram session is not authorized. Complete the Telegram session setup.",
       TELEGRAM_INVITE_LINK_REQUIRES_JOINED_CHANNEL: "The Telegram account must already be a member of this private channel. Use its private channel link after joining.",
       TELEGRAM_CHANNEL_PEER_ID_UNAVAILABLE: "Telegram did not return a stable channel ID; this scan cannot be imported safely.",
+      TELEGRAM_CHANNEL_ACCESS_HASH_UNAVAILABLE: "Telegram did not return the account-scoped channel access mapping; this scan cannot be imported safely.",
       INVALID_TELEGRAM_CHANNEL_SOURCE: "The Telegram channel link or username is invalid.",
     };
     return jsonResponse({
