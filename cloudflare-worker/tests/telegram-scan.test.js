@@ -96,9 +96,9 @@ describe("MTProto channel scan adapter", () => {
   });
 
   it("continues pagination when a fetched Telegram page has no matching media", () => {
-    const page = buildTelegramScanPage([], 100, true);
+    const page = buildTelegramScanPage([], 100, true, [{ id: 27 }, { id: 26 }]);
     expect(page.messages).toEqual([]);
-    expect(page.nextOffsetId).toBeNull();
+    expect(page.nextOffsetId).toBe(26);
     expect(page.hasMore).toBe(true);
   });
 
