@@ -264,3 +264,9 @@ TELEGRAM_SESSION
 ```
 
 The Worker uses the pinned `teleproto@1.229.0` package and `nodejs_compat`. Credentials and session strings must be configured as Cloudflare Worker secrets; never commit them. Live session authorization and real channel playback remain unverified until the final pre-production gate. Source-pinned media currently streams directly from MTProto; Phase 4 adds R2 on-demand caching.
+
+Access-hash handling:
+- The Admin scan response includes the resolved channel access hash so the explicit Add action can persist it.
+- The value is stored server-side (episode columns / book-volume JSON) and is not included in the public catalog or playback URL.
+- The media Worker loads it from the exact peer + message mapping and constructs an `Api.InputPeerChannel`; it does not depend on an entity cache surviving an isolate restart.
+- The value is account-session-scoped. Keep the same authorized Telegram session for playback; if that account session is replaced, source mappings may need a reviewed refresh.
