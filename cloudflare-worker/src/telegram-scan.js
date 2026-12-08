@@ -45,6 +45,7 @@ export function normalizeTelegramScanMessage(message = {}) {
   return {
     messageId: id,
     sourcePeerId: normalizeTelegramPeerId(message.sourcePeerId || message.peerId || message.channelId),
+    sourceAccessHash: String(message.sourceAccessHash || message.accessHash || ''),
     fileName: String(message.fileName || filename?.fileName || filename?.file_name || ""),
     mimeType: String(message.mimeType || media.mimeType || media.mime_type || ""),
     size: Number(message.size || media.size || media.fileSize || media.file_size || 0),
