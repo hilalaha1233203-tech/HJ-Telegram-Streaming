@@ -1,7 +1,7 @@
 # Phase 3 — Admin Scan + Add (Worker)
 
 Date: 2026-12-08  
-Status: **AUDIT STARTED — MOCKED IMPLEMENTATION ONLY; LIVE TELEGRAM NOT VERIFIED.**
+Status: **ISOLATED SCAN CONTRACT + METADATA HELPERS IMPLEMENTED; LIVE TELEGRAM / SOURCE-AWARE PLAYBACK NOT VERIFIED.**
 
 ## Goal
 
@@ -43,3 +43,18 @@ Admin auth; source validation; public/private source parsing; mock channel resol
 - No R2, Supabase Production SQL, HJ Files, Telegram originals, or Episode Analytics changes.
 - No containers, VPS, paid runtime, or always-on Node runtime.
 - Live MTProto tests remain deferred to final pre-production after Phase 2 handshake gate.
+
+## Implemented on the Phase 3 review branch
+
+- Added admin-authenticated `GET /telegram/scan`, separate from the compatible indexed-media `GET /telegram/messages` route.
+- The route validates the source, bounds page size to 100, validates the message cursor, and returns an explicit `MTPROTO_CHANNEL_SCAN_NOT_READY` response while the authorized-session adapter is not verified.
+- Added pure helpers for public username, private channel and invite-link normalization; metadata normalization; duplicate elimination; and stable cursor generation.
+- Added unit tests for source normalization, malformed inputs, metadata normalization, duplicate IDs and pagination.
+- Channel-pinned media requests fail closed with `MTPROTO_SOURCE_MAPPING_NOT_READY`; they cannot accidentally resolve through a message-ID-only indexed record from another channel.
+- Existing `/telegram/messages`, media access, tickets, entitlements, R2 cache, Range/HEAD, CORS and cleanup code paths remain unchanged.
+
+## Remaining hard gates
+
+- The current Phase 2 proof is not an authorized account session. A real MTProto handshake, saved session, channel resolution/history scan, and message media lookup are not verified.
+- Source-aware playback by immutable channel peer + message ID is not implemented yet. It must be completed and tested before Phase 3 can be called end-to-end complete.
+- No live Telegram scan or playback is claimed by this branch.
