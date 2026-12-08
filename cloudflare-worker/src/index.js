@@ -3206,6 +3206,48 @@ async function handleTelegramMessages(
   }
 }
 
+async function handleTelegramChannelScan(request, env) {
+  const origin = request.headers.get("origin") || "";
+  const authHeader = request.headers.get("authorization") || "";
+  const user = await getSupabaseUser(env, authHeader);
+
+  if (user?.app_metadata?.role !== "admin") {
+    return jsonResponse(
+      { error: authHeader ? "FORBIDDEN" : "UNAUTHORIZED" },
+      authHeader ? 403 : 401,
+      origin,
+      env
+    );
+  }
+
+  const url = new URL(request.url);
+  const source = String(url.searchParams.get("source") || "").trim();
+  const validUsername = /^@?[a-zA-Z][a-zA-Z0-9_]{3,}$/.test(source);
+  const validTelegramLink = /^https?:\/\/t\.me\/(?:\+?[A-Za-z0-9_-]+|c\/[0-9]+(?:\/[0-9]+)?)$/i.test(source);
+  if (!source || source.length > 255 || (!validUsername && !validTelegramLink)) {
+    return jsonResponse({ error: "INVALID_TELEGRAM_CHANNEL_SOURCE" }, 400, origin, env);
+  }
+
+  const requestedLimit = Number(url.searchParams.get("limit") || 100);
+  const limit = Number.isSafeInteger(requestedLimit) ? Math.min(100, Math.max(1, requestedLimit)) : 100;
+  const offsetId = Number(url.searchParams.get("offset_id") || 0);
+  if (!Number.isSafeInteger(offsetId) || offsetId < 0) {
+    return jsonResponse({ error: "INVALID_TELEGRAM_SCAN_CURSOR" }, 400, origin, env);
+  }
+
+  // This route is intentionally isolated from /telegram/messages (the indexed-media
+  // compatibility route). Live channel history requires the Phase 2 authorized
+  // MTProto runtime, which has not yet passed its session/handshake gate.
+  return jsonResponse({
+    error: "MTPROTO_CHANNEL_SCAN_NOT_READY",
+    detail: "The channel source was accepted, but live MTProto channel scanning is not enabled until the authorized-session runtime gate is verified.",
+    source,
+    limit,
+    offsetId: offsetId || null,
+    liveScanVerified: false,
+  }, 503, origin, env);
+}
+
 async function handleTelegramStatus(
   request,
   env
@@ -3372,6 +3414,16 @@ export default {
         "/telegram/messages"
       ) {
         return handleTelegramMessages(
+          request,
+          env
+        );
+      }
+
+      if (
+        url.pathname ===
+        "/telegram/scan"
+      ) {
+        return handleTelegramChannelScan(
           request,
           env
         );
