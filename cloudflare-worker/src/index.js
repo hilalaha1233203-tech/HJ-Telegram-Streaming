@@ -2509,14 +2509,14 @@ async function handleChunkedMedia(
   );
 }
 
-async function fillMtprotoMediaCache(env, descriptor, expected, sourcePeerId, sourceAccessHash) {
+async function fillMtprotoMediaCache(env, descriptor, expected, sourcePeerId, sourceAccessHash, resolveSourceMessage = resolveTelegramSourceMessage) {
   if (!/^-?\d+$/.test(String(sourceAccessHash || "")) || String(sourceAccessHash) === "0") {
     throw Object.assign(new Error("The original Telegram channel access mapping is missing."), {
       code: "TELEGRAM_SOURCE_ACCESS_HASH_MISSING",
     });
   }
 
-  const resolved = await resolveTelegramSourceMessage({
+  const resolved = await resolveSourceMessage({
     env,
     sourcePeerId,
     sourceAccessHash,
@@ -2623,7 +2623,7 @@ async function fillMtprotoMediaCache(env, descriptor, expected, sourcePeerId, so
   }
 }
 
-async function ensureMtprotoMediaCache(env, descriptor, expected, sourcePeerId, sourceAccessHash) {
+async function ensureMtprotoMediaCache(env, descriptor, expected, sourcePeerId, sourceAccessHash, resolveSourceMessage = resolveTelegramSourceMessage) {
   const bucket = cacheBucket(env);
   const existingPromise = mtprotoCacheFillPromises.get(descriptor.key);
   if (existingPromise) {
@@ -2639,7 +2639,7 @@ async function ensureMtprotoMediaCache(env, descriptor, expected, sourcePeerId, 
   const fillPromise = (async () => {
     const existing = await getValidatedCache(bucket, descriptor, expected);
     if (existing.hit) return;
-    await fillMtprotoMediaCache(env, descriptor, expected, sourcePeerId, sourceAccessHash);
+    await fillMtprotoMediaCache(env, descriptor, expected, sourcePeerId, sourceAccessHash, resolveSourceMessage);
   })();
   mtprotoCacheFillPromises.set(descriptor.key, fillPromise);
 
@@ -2655,7 +2655,7 @@ async function ensureMtprotoMediaCache(env, descriptor, expected, sourcePeerId, 
   }
 }
 
-async function serveMtprotoMediaFromR2(request, env, kind, messageId, sourcePeerId, policyRow, origin) {
+export async function serveMtprotoMediaFromR2(request, env, kind, messageId, sourcePeerId, policyRow, origin, resolveSourceMessage = resolveTelegramSourceMessage) {
   const descriptor = await buildMtprotoCacheDescriptor(kind, messageId, sourcePeerId, policyRow);
   if (descriptor.error) {
     const status = descriptor.error === "MTPROTO_R2_SINGLE_PUT_LIMIT" ? 413
@@ -2745,7 +2745,8 @@ async function serveMtprotoMediaFromR2(request, env, kind, messageId, sourcePeer
       descriptor,
       expected,
       sourcePeerId,
-      String(policyRow?.telegram_source_access_hash || "")
+      String(policyRow?.telegram_source_access_hash || ""),
+      resolveSourceMessage
     );
   } catch (error) {
     const code = String(error?.code || "");
