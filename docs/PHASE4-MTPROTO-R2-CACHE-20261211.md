@@ -31,6 +31,14 @@ Status: **PRIVATE-MAPPING R2 IMPLEMENTATION + AUTOMATED CI VERIFIED; LIVE TELEGR
 - Cloudflare R2 Free currently includes 10 GB-month storage, 1 million Class A operations, and 10 million Class B operations; internet egress is free. The account's actual storage/operation consumption is not visible to repository CI, so Free-tier feasibility is not verified.
 - Cross-isolate duplicate fills, very large files, slow clients, cancellation, and retry behavior still require further tests and runtime measurement.
 
+## Read-only live R2 inspection (2026-12-11)
+
+- The existing `hj-groups-media` R2 bucket exists in the APAC location.
+- The bucket currently has one object under `streaming-cache/`: the public catalog JSON (about 455 KB). No MTProto media-cache objects exist yet.
+- Account-level R2 metrics showed 5 objects / about 11.28 MB across the account at inspection time; this is a point-in-time object snapshot, not monthly operation or billing usage.
+- The existing `streaming-cache/` lifecycle expiry is 172800 seconds (2 days); it was not changed.
+- The bucket-level CORS list still contains retired Voroa/Vercel origins and does not list the current Pages origin. The Worker-proxied media path uses Worker CORS headers instead of direct browser-to-R2 access. The bucket CORS configuration was not changed; any cleanup requires explicit production approval.
+
 ## Tests added
 
 - R2 miss → private mapping lookup → MTProto source validation → fixed-length temporary/final R2 write → R2 hit.
