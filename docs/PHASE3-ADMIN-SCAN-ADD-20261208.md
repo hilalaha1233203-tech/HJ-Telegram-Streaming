@@ -1,7 +1,7 @@
 # Phase 3 — Admin Scan + Add (Worker)
 
 Date: 2026-12-08  
-Status: **SCAN + SOURCE-PINNED PLAYBACK CODE IMPLEMENTED; REQUEST-SCOPED CLIENT HARDENING ADDED; LIVE SESSION / CHANNEL TESTS PENDING.**
+Status: **SCAN + SOURCE-PINNED PLAYBACK CODE IMPLEMENTED; REQUEST-SCOPED CLIENT HARDENING + CI VERIFIED; LIVE SESSION / CHANNEL TESTS PENDING.**
 
 ## Goal
 
@@ -89,5 +89,5 @@ Admin auth; source validation; public/private source parsing; mock channel resol
 - Failed authorization attempts disconnect the newly created client before returning the sanitized authorization error.
 - Added injectable client-factory regression tests for fresh-per-call creation, scan cleanup, lookup-failure cleanup, and unauthorized-session cleanup.
 - Replaced the success response's misleading `liveScanVerified: true` claim with `liveScanPerformed: true`. This indicates the endpoint completed a live adapter call when configured; it does not claim independent production verification.
-- CI for the hardening commit is running; results will be recorded only after GitHub Actions completes.
+- GitHub Actions run [#48696172670](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/actions/runs/48696172670) on code commit `89f1d7f0f93c59820a855a7753b06e2369d3af49`: **SUCCESS**. This includes syntax/Node compatibility, Cloudflare Worker integration tests, Wrangler dry-run, and the containerless source guard. The informational live-runtime/CORS checks are not evidence of MTProto authorization.
 - No production deployment, secrets/bindings changes, Supabase migration, R2 lifecycle change, HJ Files runtime dependency, Telegram media operation, or Episode Analytics change was made.
