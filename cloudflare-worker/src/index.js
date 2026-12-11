@@ -1068,7 +1068,7 @@ async function buildMtprotoCacheDescriptor(kind, messageId, sourcePeerId, policy
     attributes: [{ className: "DocumentAttributeFilename", fileName: filename }],
   }, kind);
 
-  if (!/^\d+$/.test(documentId) || !Number.isSafeInteger(size) || size <= 0) {
+  if (!/^[1-9]\d*$/.test(documentId) || !Number.isSafeInteger(size) || size <= 0) {
     return { error: "TELEGRAM_SOURCE_METADATA_INCOMPLETE" };
   }
   if (size > MAX_R2_SINGLE_PUT_BYTES) {
@@ -2806,7 +2806,7 @@ async function streamSourcePinnedMedia(request, env, kind, messageId, sourcePeer
   const fileName = String(policyRow?.telegram_source_file_name || "").trim();
   const hasAnyMetadata = Boolean(documentId || fileSize || mimeType || fileName);
   const hasCompleteMetadata = Boolean(
-    /^\d+$/.test(documentId) &&
+    /^[1-9]\d*$/.test(documentId) &&
     Number.isSafeInteger(fileSize) && fileSize > 0 &&
     mimeType && fileName
   );
