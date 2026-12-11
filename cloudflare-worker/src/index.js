@@ -1,4 +1,4 @@
-import { resolveTelegramSourceMessage, scanTelegramChannel } from "./mtproto-channel.js";
+import { disconnectMtprotoClient, resolveTelegramSourceMessage, scanTelegramChannel } from "./mtproto-channel.js";
 import {
   MEDIA_CACHE_PREFIX,
   MEDIA_TICKET_TTL_MS,
@@ -2438,9 +2438,10 @@ async function handleChunkedMedia(
 }
 
 async function streamSourcePinnedMedia(request, env, kind, messageId, sourcePeerId, sourceAccessHash, origin) {
-  if (!/^-?\d+$/.test(String(sourceAccessHash || '')) || String(sourceAccessHash) === '0') {
+  if (!/^-?\d+$/.test(String(sourceAccessHash || "")) || String(sourceAccessHash) === "0") {
     return mediaError(422, "TELEGRAM_SOURCE_ACCESS_HASH_MISSING", origin, env, "The original channel access mapping is missing. Re-scan and re-import this item before playback.");
   }
+
   let resolved;
   try {
     resolved = await resolveTelegramSourceMessage({
@@ -2463,110 +2464,129 @@ async function streamSourcePinnedMedia(request, env, kind, messageId, sourcePeer
     return mediaError(status, safeCode, origin, env, detail);
   }
 
-  if (!resolved?.message) return mediaError(404, "TELEGRAM_SOURCE_MESSAGE_NOT_FOUND", origin, env);
-  const document = resolved.message.media?.document || resolved.message.document || null;
-  if (!document) return mediaError(404, "TELEGRAM_SOURCE_MEDIA_NOT_FOUND", origin, env);
+  const ownedClient = Boolean(resolved?.ownsClient);
+  let clientReleased = false;
+  const releaseClient = async () => {
+    if (clientReleased || !ownedClient) return;
+    clientReleased = true;
+    await disconnectMtprotoClient(resolved?.client);
+  };
 
-  const attributes = Array.isArray(document.attributes) ? document.attributes : [];
-  const hasAudio = attributes.some((item) => item?.className === "DocumentAttributeAudio");
-  const hasVideo = attributes.some((item) => item?.className === "DocumentAttributeVideo");
-  const mimeType = inferMimeType(document, kind);
-  if (
-    (kind === "audio" && !mimeType.startsWith("audio/") && !hasAudio) ||
-    (kind === "video" && !mimeType.startsWith("video/") && !hasVideo) ||
-    (kind === "document" && (mimeType.startsWith("audio/") || mimeType.startsWith("video/")))
-  ) {
-    return mediaError(415, "TELEGRAM_SOURCE_MEDIA_TYPE_MISMATCH", origin, env);
-  }
-
-  const fileSize = Number(resolved.message.file?.size || document.size || 0);
-  if (!Number.isSafeInteger(fileSize) || fileSize <= 0) {
-    return mediaError(422, "TELEGRAM_SOURCE_SIZE_INVALID", origin, env);
-  }
-  const range = parseSingleRange(request.headers.get("range"), fileSize);
-  if (range.error) {
-    if (range.error === "unsatisfiable" || range.error === "invalid-size") {
-      const headers = new Headers({
-        "Content-Range": "bytes */" + fileSize,
-        "Accept-Ranges": "bytes",
-        "Cache-Control": "private, no-store",
-      });
-      applyCors(headers, origin, env);
-      return new Response(null, { status: 416, headers });
-    }
-    return mediaError(416, "INVALID_MEDIA_RANGE", origin, env);
-  }
-
-  const filename = inferFilename(document, kind);
-  const headers = new Headers({
-    "Content-Type": mimeType,
-    "Content-Length": String(range.length),
-    "Accept-Ranges": "bytes",
-    "Content-Disposition": "inline; filename*=UTF-8''" + encodeDispositionFilename(filename),
-    "Cache-Control": "private, no-store",
-    "X-HJ-Telegram-Source": "mtproto-channel",
-    "Cross-Origin-Resource-Policy": "cross-origin",
-  });
-  if (range.partial) headers.set("Content-Range", "bytes " + range.start + "-" + range.end + "/" + fileSize);
-  applyCors(headers, origin, env);
-
-  const status = range.partial ? 206 : 200;
-  if (request.method === "HEAD") return new Response(null, { status, headers });
-
-  const alignment = 1024 * 1024;
-  const alignedOffset = Math.floor(range.start / alignment) * alignment;
-  let iterator;
+  let streamOwnsClient = false;
   try {
-    const download = await resolved.client.iterDownload(resolved.message, { offset: alignedOffset });
-    iterator = download[Symbol.asyncIterator]();
-  } catch {
-    return mediaError(502, "TELEGRAM_SOURCE_DOWNLOAD_START_FAILED", origin, env);
-  }
+    if (!resolved?.message) return mediaError(404, "TELEGRAM_SOURCE_MESSAGE_NOT_FOUND", origin, env);
+    const document = resolved.message.media?.document || resolved.message.document || null;
+    if (!document) return mediaError(404, "TELEGRAM_SOURCE_MEDIA_NOT_FOUND", origin, env);
 
-  let skipRemaining = range.start - alignedOffset;
-  let remaining = range.length;
-  const body = new ReadableStream({
-    async pull(controller) {
-      try {
-        while (remaining > 0) {
-          const next = await iterator.next();
-          if (next.done) {
-            controller.error(new Error("Telegram source ended before the requested media range was complete."));
+    const attributes = Array.isArray(document.attributes) ? document.attributes : [];
+    const hasAudio = attributes.some((item) => item?.className === "DocumentAttributeAudio");
+    const hasVideo = attributes.some((item) => item?.className === "DocumentAttributeVideo");
+    const mimeType = inferMimeType(document, kind);
+    if (
+      (kind === "audio" && !mimeType.startsWith("audio/") && !hasAudio) ||
+      (kind === "video" && !mimeType.startsWith("video/") && !hasVideo) ||
+      (kind === "document" && (mimeType.startsWith("audio/") || mimeType.startsWith("video/")))
+    ) {
+      return mediaError(415, "TELEGRAM_SOURCE_MEDIA_TYPE_MISMATCH", origin, env);
+    }
+
+    const fileSize = Number(resolved.message.file?.size || document.size || 0);
+    if (!Number.isSafeInteger(fileSize) || fileSize <= 0) {
+      return mediaError(422, "TELEGRAM_SOURCE_SIZE_INVALID", origin, env);
+    }
+    const range = parseSingleRange(request.headers.get("range"), fileSize);
+    if (range.error) {
+      if (range.error === "unsatisfiable" || range.error === "invalid-size") {
+        const headers = new Headers({
+          "Content-Range": "bytes */" + fileSize,
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "private, no-store",
+        });
+        applyCors(headers, origin, env);
+        return new Response(null, { status: 416, headers });
+      }
+      return mediaError(416, "INVALID_MEDIA_RANGE", origin, env);
+    }
+
+    const filename = inferFilename(document, kind);
+    const headers = new Headers({
+      "Content-Type": mimeType,
+      "Content-Length": String(range.length),
+      "Accept-Ranges": "bytes",
+      "Content-Disposition": "inline; filename*=UTF-8''" + encodeDispositionFilename(filename),
+      "Cache-Control": "private, no-store",
+      "X-HJ-Telegram-Source": "mtproto-channel",
+      "Cross-Origin-Resource-Policy": "cross-origin",
+    });
+    if (range.partial) headers.set("Content-Range", "bytes " + range.start + "-" + range.end + "/" + fileSize);
+    applyCors(headers, origin, env);
+
+    const status = range.partial ? 206 : 200;
+    if (request.method === "HEAD") return new Response(null, { status, headers });
+
+    const alignment = 1024 * 1024;
+    const alignedOffset = Math.floor(range.start / alignment) * alignment;
+    let iterator;
+    try {
+      const download = await resolved.client.iterDownload(resolved.message, { offset: alignedOffset });
+      iterator = download[Symbol.asyncIterator]();
+    } catch {
+      return mediaError(502, "TELEGRAM_SOURCE_DOWNLOAD_START_FAILED", origin, env);
+    }
+
+    let skipRemaining = range.start - alignedOffset;
+    let remaining = range.length;
+    const body = new ReadableStream({
+      async pull(controller) {
+        try {
+          while (remaining > 0) {
+            const next = await iterator.next();
+            if (next.done) {
+              await releaseClient();
+              controller.error(new Error("Telegram source ended before the requested media range was complete."));
+              return;
+            }
+            let chunk = next.value instanceof Uint8Array ? next.value : new Uint8Array(next.value);
+            if (skipRemaining > 0) {
+              if (chunk.byteLength <= skipRemaining) {
+                skipRemaining -= chunk.byteLength;
+                continue;
+              }
+              chunk = chunk.subarray(skipRemaining);
+              skipRemaining = 0;
+            }
+            const take = Math.min(chunk.byteLength, remaining);
+            if (take > 0) {
+              controller.enqueue(chunk.subarray(0, take));
+              remaining -= take;
+            }
+            if (remaining === 0) {
+              try { await iterator.return?.(); } catch {}
+              await releaseClient();
+              controller.close();
+            }
             return;
           }
-          let chunk = next.value instanceof Uint8Array ? next.value : new Uint8Array(next.value);
-          if (skipRemaining > 0) {
-            if (chunk.byteLength <= skipRemaining) {
-              skipRemaining -= chunk.byteLength;
-              continue;
-            }
-            chunk = chunk.subarray(skipRemaining);
-            skipRemaining = 0;
-          }
-          const take = Math.min(chunk.byteLength, remaining);
-          if (take > 0) {
-            controller.enqueue(chunk.subarray(0, take));
-            remaining -= take;
-          }
-          if (remaining === 0) {
-            controller.close();
-            try { await iterator.return?.(); } catch {}
-          }
-          return;
+          await releaseClient();
+          controller.close();
+        } catch (error) {
+          await releaseClient();
+          controller.error(error);
         }
-        controller.close();
-      } catch (error) {
-        controller.error(error);
-      }
-    },
-    async cancel() {
-      try { await iterator.return?.(); } catch {}
-    },
-  });
+      },
+      async cancel() {
+        try { await iterator.return?.(); } catch {}
+        await releaseClient();
+      },
+    });
 
-  return new Response(body, { status, headers });
+    const response = new Response(body, { status, headers });
+    streamOwnsClient = true;
+    return response;
+  } finally {
+    if (!streamOwnsClient) await releaseClient();
+  }
 }
-
 async function handleMedia(
   request,
   env,
@@ -3462,7 +3482,7 @@ async function handleTelegramChannelScan(request, env) {
       nextOffsetId: page.nextOffsetId,
       hasMore: page.hasMore,
       scannedCount: page.scannedCount,
-      liveScanVerified: true,
+      liveScanPerformed: true,
     }, 200, origin, env);
     response.headers.set("X-HJ-Telegram-Next-Offset", page.nextOffsetId ? String(page.nextOffsetId) : "");
     response.headers.set("X-HJ-Telegram-Has-More", page.hasMore ? "true" : "false");
@@ -3485,7 +3505,6 @@ async function handleTelegramChannelScan(request, env) {
     return jsonResponse({
       error: code || "TELEGRAM_SCAN_FAILED",
       detail: safeErrors[code] || "Telegram channel scan failed. Check channel access and retry.",
-      liveScanVerified: false,
     }, status, origin, env);
   }
 }
