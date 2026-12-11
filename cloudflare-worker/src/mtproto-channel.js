@@ -180,7 +180,7 @@ export function resetMtprotoClientForTests() {
 
 
 
-export async function resolveTelegramSourceMessage({ env, sourcePeerId, sourceAccessHash, messageId, clientOverride, clientFactory } = {}) {
+export async function resolveTelegramSourceMessage({ env, sourcePeerId, sourceAccessHash, messageId, clientOverride, clientFactory, sessionFactory } = {}) {
   const peerId = normalizeTelegramPeerId(sourcePeerId);
   const accessHash = String(sourceAccessHash || "").trim();
   const id = Number(messageId);
@@ -190,7 +190,7 @@ export async function resolveTelegramSourceMessage({ env, sourcePeerId, sourceAc
     throw error;
   }
   const ownsClient = !clientOverride;
-  const client = clientOverride || await getAuthorizedMtprotoClient(env, clientFactory);
+  const client = clientOverride || await getAuthorizedMtprotoClient(env, clientFactory, sessionFactory);
   try {
     const rawChannelId = BigInt(peerId.slice(4));
     const inputPeer = new Api.InputPeerChannel({
