@@ -82,6 +82,7 @@ function getDocumentMetadata(message) {
   const video = attributes.find((item) => item?.className === "DocumentAttributeVideo" || item?.w || item?.h);
   return {
     document,
+    documentId: String(document.id ?? ""),
     fileName: String(filename?.fileName || filename?.file_name || ""),
     mimeType: String(document.mimeType || document.mime_type || "").toLowerCase(),
     size: Number(document.size || document.fileSize || document.file_size || 0),
@@ -148,6 +149,7 @@ export async function scanTelegramChannel({ env, source, type = "audio", limit =
         sourcePeerId,
         sourceAccessHash,
         document: metadata.document,
+        documentId: metadata.documentId,
         fileName: metadata.fileName,
         mimeType: metadata.mimeType,
         size: metadata.size,
