@@ -444,18 +444,63 @@ function isProtectedPolicy(row) {
   );
 }
 
-async function lookupMediaPolicy(env, kind, messageId, sourcePeerId = "") {
-  const metadataColumns = "telegram_source_document_id,telegram_source_file_size,telegram_source_mime_type,telegram_source_file_name";
+async function attachPrivateTelegramSourceMapping(env, kind, messageId, sourcePeerId, row) {
+  if (!row || !sourcePeerId) return { row, error: null };
+  const baseParams = new URLSearchParams({
+    select: "source_access_hash",
+    media_kind: "eq." + String(kind),
+    source_peer_id: "eq." + String(sourcePeerId),
+    message_id: "eq." + String(messageId),
+    limit: "1",
+  });
+  const fullParams = new URLSearchParams({
+    ...Object.fromEntries(baseParams.entries()),
+    select: "source_access_hash,document_id,file_size,mime_type,file_name",
+  });
   const isSchemaMismatch = (error) => {
     const message = String(error?.message || "").toLowerCase();
     return message.includes("pgrst204") || message.includes("pgrst205") ||
       message.includes("column") || message.includes("schema cache");
   };
 
+  try {
+    let mappings;
+    try {
+      mappings = await supabaseJson(
+        env,
+        "/rest/v1/telegram_source_mappings?" + fullParams.toString(),
+        mediaIndexKey(env)
+      );
+    } catch (error) {
+      if (!isSchemaMismatch(error)) throw error;
+      mappings = await supabaseJson(
+        env,
+        "/rest/v1/telegram_source_mappings?" + baseParams.toString(),
+        mediaIndexKey(env)
+      );
+    }
+    const mapping = Array.isArray(mappings) ? mappings[0] || null : null;
+    return {
+      row: {
+        ...row,
+        telegram_source_access_hash: String(mapping?.source_access_hash || ""),
+        telegram_source_document_id: String(mapping?.document_id || ""),
+        telegram_source_file_size: Number(mapping?.file_size || 0),
+        telegram_source_mime_type: String(mapping?.mime_type || ""),
+        telegram_source_file_name: String(mapping?.file_name || ""),
+      },
+      error: null,
+    };
+  } catch (error) {
+    return { row: null, error };
+  }
+}
+
+async function lookupMediaPolicy(env, kind, messageId, sourcePeerId = "") {
   if (kind === "document" && sourcePeerId) {
     try {
       const volumeParams = new URLSearchParams({
-        select: "id,access_type,available,volumes,telegram_message_id,telegram_source_peer_id,telegram_source_access_hash",
+        select: "id,access_type,available,volumes,telegram_message_id,telegram_source_peer_id",
         volumes: "cs." + JSON.stringify([{
           telegramMessageId: Number(messageId),
           telegramSourcePeerId: String(sourcePeerId),
@@ -473,35 +518,29 @@ async function lookupMediaPolicy(env, kind, messageId, sourcePeerId = "") {
           Number(volume?.telegramMessageId) === Number(messageId) &&
           String(volume?.telegramSourcePeerId || "") === String(sourcePeerId)
         );
-        return {
-          row: {
-            ...bookRow,
-            telegram_source_access_hash: String(matchedVolume?.telegramSourceAccessHash || ""),
-            telegram_source_document_id: String(matchedVolume?.telegramSourceDocumentId || ""),
-            telegram_source_file_size: Number(matchedVolume?.telegramSourceFileSize || 0),
-            telegram_source_mime_type: String(matchedVolume?.telegramSourceMimeType || ""),
-            telegram_source_file_name: String(matchedVolume?.telegramSourceFileName || ""),
-          },
-          error: null,
-        };
+        if (matchedVolume) {
+          return attachPrivateTelegramSourceMapping(env, kind, messageId, sourcePeerId, bookRow);
+        }
       }
 
-      const baseSelect = "id,access_type,available,telegram_message_id,telegram_source_peer_id,telegram_source_access_hash";
-      const fullParams = new URLSearchParams({
-        select: baseSelect + "," + metadataColumns,
+      const topLevelParams = new URLSearchParams({
+        select: "id,access_type,available,telegram_message_id,telegram_source_peer_id",
         telegram_message_id: "eq." + String(messageId),
         telegram_source_peer_id: "eq." + String(sourcePeerId),
         limit: "1",
       });
-      let topLevelRows;
-      try {
-        topLevelRows = await supabaseJson(env, "/rest/v1/books?" + fullParams.toString(), publicKey(env));
-      } catch (error) {
-        if (!isSchemaMismatch(error)) throw error;
-        fullParams.set("select", baseSelect);
-        topLevelRows = await supabaseJson(env, "/rest/v1/books?" + fullParams.toString(), publicKey(env));
-      }
-      return { row: Array.isArray(topLevelRows) ? topLevelRows[0] || null : null, error: null };
+      const topLevelRows = await supabaseJson(
+        env,
+        "/rest/v1/books?" + topLevelParams.toString(),
+        publicKey(env)
+      );
+      return attachPrivateTelegramSourceMapping(
+        env,
+        kind,
+        messageId,
+        sourcePeerId,
+        Array.isArray(topLevelRows) ? topLevelRows[0] || null : null
+      );
     } catch (error) {
       return { row: null, error };
     }
@@ -509,28 +548,27 @@ async function lookupMediaPolicy(env, kind, messageId, sourcePeerId = "") {
 
   const table = kind === "audio" ? "episodes" : kind === "video" ? "video_episodes" : "books";
   const baseSelect = kind === "video"
-    ? "id,video_story_id,access_type,available,number,telegram_source_peer_id,telegram_source_access_hash"
+    ? "id,video_story_id,access_type,available,number,telegram_source_peer_id"
     : kind === "audio"
-      ? "id,story_id,access_type,available,episode_number,number,telegram_source_peer_id,telegram_source_access_hash"
+      ? "id,story_id,access_type,available,episode_number,number,telegram_source_peer_id"
       : "id,access_type";
 
   const params = new URLSearchParams({
-    select: baseSelect + (kind === "audio" || kind === "video" ? "," + metadataColumns : ""),
+    select: baseSelect,
     telegram_message_id: "eq." + String(messageId),
     limit: "1",
   });
   if (sourcePeerId) params.set("telegram_source_peer_id", "eq." + String(sourcePeerId));
 
   try {
-    let rows;
-    try {
-      rows = await supabaseJson(env, "/rest/v1/" + table + "?" + params.toString(), publicKey(env));
-    } catch (error) {
-      if (!isSchemaMismatch(error) || (kind !== "audio" && kind !== "video")) throw error;
-      params.set("select", baseSelect);
-      rows = await supabaseJson(env, "/rest/v1/" + table + "?" + params.toString(), publicKey(env));
-    }
-    return { row: Array.isArray(rows) ? rows[0] || null : null, error: null };
+    const rows = await supabaseJson(env, "/rest/v1/" + table + "?" + params.toString(), publicKey(env));
+    return attachPrivateTelegramSourceMapping(
+      env,
+      kind,
+      messageId,
+      sourcePeerId,
+      Array.isArray(rows) ? rows[0] || null : null
+    );
   } catch (error) {
     return { row: null, error };
   }
