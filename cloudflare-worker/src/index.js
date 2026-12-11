@@ -25,7 +25,7 @@ const DEFAULT_ALLOWED_ORIGINS = [
 ];
 
 const CONTENT_TYPES = new Set(["audio", "video", "document"]);
-const MAX_R2_SINGLE_PUT_BYTES = 5 * 1024 * 1024 * 1024;
+const MAX_R2_SINGLE_PUT_BYTES = (5 * 1024 * 1024 * 1024) - (5 * 1024 * 1024);
 const mtprotoCacheFillPromises = new Map();
 const LISTENER_PATHS = new Set([
   "/listener/start",
@@ -2681,7 +2681,7 @@ export async function serveMtprotoMediaFromR2(request, env, kind, messageId, sou
       : descriptor.error === "TELEGRAM_SOURCE_MEDIA_TYPE_MISMATCH" ? 415
       : 422;
     const detail = descriptor.error === "MTPROTO_R2_SINGLE_PUT_LIMIT"
-      ? "This file exceeds the current R2 single-PUT cache limit of 5 GiB. Multipart caching is not implemented; no media was copied."
+      ? "This file exceeds the current R2 single-PUT cache limit of 4.995 GiB (5 GiB minus 5 MiB). Multipart caching is not implemented; no media was copied."
       : descriptor.error === "TELEGRAM_SOURCE_MEDIA_TYPE_MISMATCH"
         ? "The saved Telegram media type does not match this playback route."
         : "The imported Telegram media metadata is incomplete. Re-scan and re-import this episode.";
