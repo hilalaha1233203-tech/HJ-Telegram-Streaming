@@ -118,7 +118,7 @@ jobs:
 
       - name: Cloudflare Worker dry run
         working-directory: cloudflare-worker
-        run: npx wrangler@4.146.0 deploy --dry-run --outdir .wrangler-dry-run
+        run: npx wrangler@4.173.1 deploy --dry-run --outdir .wrangler-dry-run
 
       - name: Cloudflare Worker containerless source guard
         working-directory: cloudflare-worker
