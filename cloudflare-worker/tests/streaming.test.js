@@ -75,6 +75,35 @@ const BASE_MEDIA = {
     },
     body: new TextEncoder().encode("%PDF-303!!"),
   },
+  "audio:907": {
+    index: {
+      storage_chat_id: 12345,
+      telegram_message_id: 907,
+      media_kind: "audio",
+      file_id: "fid-a907",
+      file_unique_id: "uid-a907",
+      file_name: "track.mp3",
+      mime_type: "audio/mpeg",
+      file_size: 10,
+      duration: 10,
+      updated_at: "2026-12-11T00:00:00Z",
+    },
+    policy: {
+      id: 907,
+      story_id: 10,
+      access_type: "free",
+      available: true,
+      episode_number: 1,
+      number: 1,
+      telegram_source_peer_id: "-100123456",
+      telegram_source_access_hash: "987654321",
+      telegram_source_document_id: "7654321",
+      telegram_source_file_size: 10,
+      telegram_source_mime_type: "audio/mpeg",
+      telegram_source_file_name: "track.mp3",
+    },
+    body: new TextEncoder().encode("abcdefghij"),
+  },
   "audio:404": {
     index: {
       storage_chat_id: 12345,
@@ -1293,6 +1322,19 @@ describe("Phase 4 MTProto on-demand R2 cache", () => {
     });
     return serveMtprotoMediaFromR2(request, env, "audio", messageId, sourcePeerId, row, ORIGIN, resolver);
   }
+
+  it("routes source-pinned HEAD through saved metadata without a Telegram connection", async () => {
+    const response = await request("/audio/message/907?source_peer_id=-100123456", {
+      method: "HEAD",
+      headers: { Origin: ORIGIN },
+    });
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Content-Length")).toBe("10");
+    expect(response.headers.get("X-HJ-Telegram-Cache")).toBe("MISS");
+    expect(state.calls.getFile).toBe(0);
+    expect(state.calls.file).toBe(0);
+    expect(await response.text()).toBe("");
+  });
 
   it("fills R2 on a miss, then serves cache hits and ranges without another MTProto client", async () => {
     const bytes = new TextEncoder().encode("abcdefghij");
