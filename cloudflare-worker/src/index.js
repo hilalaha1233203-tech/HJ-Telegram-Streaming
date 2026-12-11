@@ -2536,6 +2536,11 @@ async function fillMtprotoMediaCache(env, descriptor, expected, sourcePeerId, so
         code: "TELEGRAM_SOURCE_MESSAGE_NOT_FOUND",
       });
     }
+    if (Number(resolved.message.id) !== Number(descriptor.messageId)) {
+      throw Object.assign(new Error("Telegram resolved a different source message than the imported identity."), {
+        code: "TELEGRAM_SOURCE_MESSAGE_ID_MISMATCH",
+      });
+    }
     const document = resolved.message.media?.document || resolved.message.document || null;
     if (!document) {
       throw Object.assign(new Error("The original Telegram message has no document media."), {
