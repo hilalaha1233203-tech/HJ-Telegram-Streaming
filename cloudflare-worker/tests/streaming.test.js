@@ -465,6 +465,8 @@ describe("Phase 3 channel-pinned playback guard", () => {
       error: "MTPROTO_CONFIG_MISSING",
     });
     expect(state.calls.getFile).toBe(0);
+    expect(state.calls.privateMappingApiKeys).toContain(env.SUPABASE_SERVICE_ROLE_KEY);
+    expect(state.calls.privateMappingApiKeys).not.toContain(env.SUPABASE_ANON_KEY);
   });
 
   it("rejects malformed source peer IDs before attempting media access", async () => {
@@ -481,7 +483,7 @@ describe("Phase 3 channel-pinned playback guard", () => {
   it("binds protected source-pinned tickets to the original Telegram peer ID", async () => {
     state.media.get("audio:101").policy.telegram_source_peer_id = "-100123456";
     state.media.get("audio:101").policy.access_type = "premium";
-    state.media.get("audio:101").policy.telegram_source_access_hash = "987654";
+    state.sourceMappings.set("audio:-100123456:101", { source_access_hash: "987654" });
     const response = await request("/media-ticket/audio/message/101?source_peer_id=-100123456", {
       headers: { Origin: ORIGIN, Authorization: "Bearer admin", "User-Agent": "HJ-Test/1.0" },
     });
