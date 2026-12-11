@@ -4,6 +4,7 @@ import worker, {
   buildMediaDescriptor,
   buildChunkDescriptor,
   createMediaTicket,
+  serveMtprotoMediaFromR2,
 } from "../src/index.js";
 
 const MB = 1024 * 1024;
@@ -1242,3 +1243,141 @@ function base64Url(bytes) {
     .replace(/\//g, "_")
     .replace(/=+$/g, "");
 }
+
+
+describe("Phase 4 MTProto on-demand R2 cache", () => {
+  const sourcePeerId = "-100123456";
+
+  function policy(messageId, overrides = {}) {
+    return {
+      id: 900 + Number(messageId),
+      telegram_source_access_hash: "987654321",
+      telegram_source_document_id: "7654321",
+      telegram_source_file_size: 10,
+      telegram_source_mime_type: "audio/mpeg",
+      telegram_source_file_name: "track.mp3",
+      ...overrides,
+    };
+  }
+
+  function resolverFor(bytes, overrides = {}) {
+    const client = {
+      disconnect: vi.fn(async () => {}),
+      iterDownload: vi.fn(async function* () {
+        const chunks = overrides.chunks || [bytes];
+        for (const chunk of chunks) yield chunk;
+      }),
+    };
+    const document = {
+      id: overrides.documentId || "7654321",
+      size: overrides.documentSize || bytes.byteLength,
+      mimeType: "audio/mpeg",
+      attributes: [{ className: "DocumentAttributeFilename", fileName: "track.mp3" }],
+    };
+    const message = {
+      id: 901,
+      file: { size: overrides.fileSize || bytes.byteLength },
+      media: { document },
+    };
+    return {
+      client,
+      message,
+      resolver: vi.fn(async () => ({ client, message, ownsClient: true })),
+    };
+  }
+
+  async function serve(messageId, row, resolver, init = {}) {
+    const request = new Request("https://worker.test/audio/message/" + messageId + "?source_peer_id=" + sourcePeerId, {
+      headers: { Origin: ORIGIN, ...(init.headers || {}) },
+      method: init.method || "GET",
+    });
+    return serveMtprotoMediaFromR2(request, env, "audio", messageId, sourcePeerId, row, ORIGIN, resolver);
+  }
+
+  it("fills R2 on a miss, then serves cache hits and ranges without another MTProto client", async () => {
+    const bytes = new TextEncoder().encode("abcdefghij");
+    const fake = resolverFor(bytes);
+    const first = await serve(901, policy(901), fake.resolver);
+    expect(first.status).toBe(200);
+    expect(first.headers.get("X-HJ-Telegram-Cache")).toBe("HIT");
+    expect(await readText(first)).toBe("abcdefghij");
+    expect(fake.resolver).toHaveBeenCalledTimes(1);
+    expect(fake.client.disconnect).toHaveBeenCalledTimes(1);
+
+    const noSecondConnection = vi.fn(async () => {
+      throw new Error("MTProto must not be called for an R2 cache hit");
+    });
+    const range = await serve(901, policy(901), noSecondConnection, {
+      headers: { Range: "bytes=2-4" },
+    });
+    expect(range.status).toBe(206);
+    expect(range.headers.get("Content-Range")).toBe("bytes 2-4/10");
+    expect(range.headers.get("X-HJ-Telegram-Cache")).toBe("HIT");
+    expect(await readText(range)).toBe("cde");
+    expect(noSecondConnection).not.toHaveBeenCalled();
+
+    const head = await serve(901, policy(901), noSecondConnection, { method: "HEAD" });
+    expect(head.status).toBe(200);
+    expect(head.headers.get("Content-Length")).toBe("10");
+    expect(await head.text()).toBe("");
+    expect(noSecondConnection).not.toHaveBeenCalled();
+  });
+
+  it("answers HEAD on an R2 miss without opening an MTProto session", async () => {
+    const resolver = vi.fn(async () => {
+      throw new Error("HEAD cache miss must not connect to Telegram");
+    });
+    const response = await serve(902, policy(902), resolver, { method: "HEAD" });
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Content-Length")).toBe("10");
+    expect(response.headers.get("X-HJ-Telegram-Cache")).toBe("MISS");
+    expect(resolver).not.toHaveBeenCalled();
+  });
+
+  it("rejects stale Telegram document identity and disconnects the source client", async () => {
+    const bytes = new TextEncoder().encode("abcdefghij");
+    const fake = resolverFor(bytes, { documentId: "9999999" });
+    const response = await serve(903, policy(903), fake.resolver);
+    expect(response.status).toBe(409);
+    await expect(response.json()).resolves.toMatchObject({ error: "TELEGRAM_SOURCE_METADATA_STALE" });
+    expect(fake.client.disconnect).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects metadata larger than the R2 single-PUT limit before connecting to Telegram", async () => {
+    const resolver = vi.fn(async () => {
+      throw new Error("oversized source must be rejected before MTProto");
+    });
+    const response = await serve(904, policy(904, {
+      telegram_source_file_size: 5 * 1024 * 1024 * 1024 + 1,
+    }), resolver);
+    expect(response.status).toBe(413);
+    await expect(response.json()).resolves.toMatchObject({ error: "MTPROTO_R2_SINGLE_PUT_LIMIT" });
+    expect(resolver).not.toHaveBeenCalled();
+  });
+
+  it("does not publish an R2 object when the MTProto stream ends before the indexed size", async () => {
+    const shortBytes = new TextEncoder().encode("short");
+    const fake = resolverFor(shortBytes);
+    const response = await serve(905, policy(905), fake.resolver);
+    expect(response.status).toBe(422);
+    await expect(response.json()).resolves.toMatchObject({ error: "TELEGRAM_SOURCE_SIZE_MISMATCH" });
+    expect(fake.client.disconnect).toHaveBeenCalledTimes(1);
+    const listed = await env.MEDIA_CACHE.list({ prefix: "streaming-cache/mtproto-media/audio/" });
+    expect(listed.objects).toHaveLength(0);
+  });
+
+  it("coalesces concurrent cache misses within the same Worker isolate", async () => {
+    const bytes = new TextEncoder().encode("abcdefghij");
+    const fake = resolverFor(bytes);
+    const [first, second] = await Promise.all([
+      serve(906, policy(906), fake.resolver),
+      serve(906, policy(906), fake.resolver),
+    ]);
+    expect(first.status).toBe(200);
+    expect(second.status).toBe(200);
+    expect(fake.resolver).toHaveBeenCalledTimes(1);
+    expect(fake.client.disconnect).toHaveBeenCalledTimes(1);
+    expect(await readText(first)).toBe("abcdefghij");
+    expect(await readText(second)).toBe("abcdefghij");
+  });
+});
