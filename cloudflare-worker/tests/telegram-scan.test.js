@@ -164,7 +164,7 @@ describe("MTProto request-scoped client lifecycle", () => {
       return client;
     });
 
-    const first = await getAuthorizedMtprotoClient(credentials, factory);
+    const first = await getAuthorizedMtprotoClient(credentials, factory, (value) => value);
     const second = await getAuthorizedMtprotoClient(credentials, factory);
 
     expect(factory).toHaveBeenCalledTimes(2);
@@ -181,6 +181,7 @@ describe("MTProto request-scoped client lifecycle", () => {
       source: "@HJStories",
       type: "audio",
       clientFactory: () => client,
+      sessionFactory: (value) => value,
     });
 
     expect(page.messages).toHaveLength(1);
@@ -208,7 +209,7 @@ describe("MTProto request-scoped client lifecycle", () => {
       isUserAuthorized: vi.fn(async () => false),
     });
 
-    await expect(getAuthorizedMtprotoClient(credentials, () => client))
+    await expect(getAuthorizedMtprotoClient(credentials, () => client, (value) => value))
       .rejects.toMatchObject({ code: "MTPROTO_SESSION_NOT_AUTHORIZED" });
 
     expect(client.disconnect).toHaveBeenCalledTimes(1);
