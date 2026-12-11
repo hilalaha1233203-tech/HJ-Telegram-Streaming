@@ -20,5 +20,9 @@
     "teleproto": "^1.229.0",
     "pdf-lib": "^1.17.1",
     "jszip": "^3.10.1"
+  },
+  "overrides": {
+    "body-parser": "^2.4.0",
+    "proxy-addr": "^2.0.8"
   }
 }
