@@ -102,7 +102,7 @@ function matchesMediaType(metadata, type) {
   return false;
 }
 
-export async function scanTelegramChannel({ env, source, type = "audio", limit = 100, offsetId = 0, clientOverride } = {}) {
+export async function scanTelegramChannel({ env, source, type = "audio", limit = 100, offsetId = 0, clientOverride, clientFactory } = {}) {
   const normalizedSource = normalizeTelegramChannelSource(source);
   if (!normalizedSource) {
     const error = new Error("Invalid Telegram channel source.");
@@ -118,7 +118,7 @@ export async function scanTelegramChannel({ env, source, type = "audio", limit =
   const safeLimit = Math.min(100, Math.max(1, Number(limit) || 100));
   const safeOffset = Math.max(0, Number(offsetId) || 0);
   const ownsClient = !clientOverride;
-  const client = clientOverride || await getAuthorizedMtprotoClient(env);
+  const client = clientOverride || await getAuthorizedMtprotoClient(env, clientFactory);
   try {
     const entity = await client.getEntity(normalizedSource.value);
     const sourcePeerId = normalizeTelegramPeerId(entity?.id ?? entity?.channelId);
@@ -179,7 +179,7 @@ export function resetMtprotoClientForTests() {
 
 
 
-export async function resolveTelegramSourceMessage({ env, sourcePeerId, sourceAccessHash, messageId, clientOverride } = {}) {
+export async function resolveTelegramSourceMessage({ env, sourcePeerId, sourceAccessHash, messageId, clientOverride, clientFactory } = {}) {
   const peerId = normalizeTelegramPeerId(sourcePeerId);
   const accessHash = String(sourceAccessHash || "").trim();
   const id = Number(messageId);
@@ -189,7 +189,7 @@ export async function resolveTelegramSourceMessage({ env, sourcePeerId, sourceAc
     throw error;
   }
   const ownsClient = !clientOverride;
-  const client = clientOverride || await getAuthorizedMtprotoClient(env);
+  const client = clientOverride || await getAuthorizedMtprotoClient(env, clientFactory);
   try {
     const rawChannelId = BigInt(peerId.slice(4));
     const inputPeer = new Api.InputPeerChannel({
