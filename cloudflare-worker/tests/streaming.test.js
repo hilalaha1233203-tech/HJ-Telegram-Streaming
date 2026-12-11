@@ -1397,12 +1397,15 @@ describe("Phase 4 MTProto on-demand R2 cache", () => {
     expect(resolver).not.toHaveBeenCalled();
   });
 
-  it("does not publish an R2 object when the MTProto stream ends before the indexed size", async () => {
-    const shortBytes = new TextEncoder().encode("short");
-    const fake = resolverFor(shortBytes, { messageId: 905, documentSize: 10, fileSize: 10 });
+  it("does not publish an R2 object when MTProto download startup fails", async () => {
+    const bytes = new TextEncoder().encode("abcdefghij");
+    const fake = resolverFor(bytes, { messageId: 905 });
+    fake.client.iterDownload = vi.fn(async () => {
+      throw new Error("simulated Telegram download startup failure");
+    });
     const response = await serve(905, policy(905), fake.resolver);
-    expect(response.status).toBe(422);
-    await expect(response.json()).resolves.toMatchObject({ error: "TELEGRAM_SOURCE_SIZE_MISMATCH" });
+    expect(response.status).toBe(502);
+    await expect(response.json()).resolves.toMatchObject({ error: "TELEGRAM_SOURCE_DOWNLOAD_START_FAILED" });
     expect(fake.client.disconnect).toHaveBeenCalledTimes(1);
     const listed = await env.MEDIA_CACHE.list({ prefix: "streaming-cache/mtproto-media/audio/" });
     expect(listed.objects).toHaveLength(0);
