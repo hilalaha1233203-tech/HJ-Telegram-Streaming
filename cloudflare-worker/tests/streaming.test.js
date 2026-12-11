@@ -434,10 +434,9 @@ describe("Phase 3 admin channel scan contract", () => {
       headers: { Authorization: "Bearer admin" },
     });
     expect(response.status).toBe(503);
-    await expect(response.json()).resolves.toMatchObject({
-      error: "MTPROTO_CONFIG_MISSING",
-      liveScanVerified: false,
-    });
+    const payload = await response.json();
+    expect(payload).toMatchObject({ error: "MTPROTO_CONFIG_MISSING" });
+    expect(payload).not.toHaveProperty("liveScanVerified");
     expect(state.calls.getFile).toBe(0);
     expect(state.calls.sendDocument).toBe(0);
   });
