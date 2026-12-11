@@ -241,7 +241,7 @@ async function fakeFetch(input, options = {}) {
       const mediaKind = String(url.searchParams.get("media_kind") || "").replace(/^eq\./, "");
       const sourcePeerId = String(url.searchParams.get("source_peer_id") || "").replace(/^eq\./, "");
       const messageId = Number(String(url.searchParams.get("message_id") || "").replace(/^eq\./, ""));
-      state.calls.privateMappingApiKeys.push(options.headers?.get?.("apikey") || "");
+      state.calls.privateMappingApiKeys.push(options.headers?.apikey || options.headers?.get?.("apikey") || "");
       const row = state.sourceMappings.get(mediaKind + ":" + sourcePeerId + ":" + messageId);
       return json(row ? [row] : []);
     }
