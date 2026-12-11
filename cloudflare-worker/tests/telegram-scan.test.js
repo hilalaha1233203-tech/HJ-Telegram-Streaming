@@ -165,7 +165,7 @@ describe("MTProto request-scoped client lifecycle", () => {
     });
 
     const first = await getAuthorizedMtprotoClient(credentials, factory, (value) => value);
-    const second = await getAuthorizedMtprotoClient(credentials, factory);
+    const second = await getAuthorizedMtprotoClient(credentials, factory, (value) => value);
 
     expect(factory).toHaveBeenCalledTimes(2);
     expect(first).toBe(clients[0]);
@@ -199,6 +199,7 @@ describe("MTProto request-scoped client lifecycle", () => {
       sourceAccessHash: "987654",
       messageId: 77,
       clientFactory: () => client,
+      sessionFactory: (value) => value,
     })).rejects.toThrow("simulated Telegram lookup failure");
 
     expect(client.disconnect).toHaveBeenCalledTimes(1);
