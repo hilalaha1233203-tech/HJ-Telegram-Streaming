@@ -30,7 +30,7 @@ jobs:
         run: npm install
 
       - name: Root production dependency audit
-        run: npm audit --omit=dev --audit-level=high
+        run: npm audit --omit=dev --audit-level=moderate
 
 
       - name: Live Telegram runtime configuration (informational until production Worker deploy)
