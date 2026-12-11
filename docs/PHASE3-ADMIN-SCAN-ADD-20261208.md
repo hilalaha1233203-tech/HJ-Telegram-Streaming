@@ -1,7 +1,7 @@
 # Phase 3 — Admin Scan + Add (Worker)
 
 Date: 2026-12-08  
-Status: **MTProto SCAN + SOURCE-PINNED PLAYBACK CODE IMPLEMENTED; LIVE SESSION / CHANNEL TESTS PENDING.**
+Status: **SCAN + SOURCE-PINNED PLAYBACK CODE IMPLEMENTED; REQUEST-SCOPED CLIENT HARDENING ADDED; LIVE SESSION / CHANNEL TESTS PENDING.**
 
 ## Goal
 
@@ -47,16 +47,16 @@ Admin auth; source validation; public/private source parsing; mock channel resol
 ## Implemented on the Phase 3 review branch
 
 - Added admin-authenticated `GET /telegram/scan`, separate from the compatible indexed-media `GET /telegram/messages` route.
-- The route validates the source, bounds page size to 100, validates the message cursor, and returns an explicit `MTPROTO_CHANNEL_SCAN_NOT_READY` response while the authorized-session adapter is not verified.
+- The route validates the source, bounds page size to 100, validates the message cursor, and invokes the MTProto adapter. Missing credentials or an unauthorized session fail closed; the route does not write episode or media data.
 - Added pure helpers for public username, private channel and invite-link normalization; metadata normalization; duplicate elimination; and stable cursor generation.
 - Added unit tests for source normalization, malformed inputs, metadata normalization, duplicate IDs and pagination.
-- Channel-pinned media requests fail closed with `MTPROTO_SOURCE_MAPPING_NOT_READY`; they cannot accidentally resolve through a message-ID-only indexed record from another channel.
+- Channel-pinned media requests resolve the exact stored source peer + message ID and fail closed; they cannot fall back to a message-ID-only indexed record from another channel.
 - Existing `/telegram/messages`, media access, tickets, entitlements, R2 cache, Range/HEAD, CORS and cleanup code paths remain unchanged.
 
 ## Remaining hard gates
 
 - The current Phase 2 proof is not an authorized account session. A real MTProto handshake, saved session, channel resolution/history scan, and message media lookup are not verified.
-- Source-aware playback by immutable channel peer + message ID is not implemented yet. It must be completed and tested before Phase 3 can be called end-to-end complete.
+- Source-aware playback by immutable channel peer + message ID is implemented in code, but real Telegram message lookup and playback remain unverified.
 - No live Telegram scan or playback is claimed by this branch.
 
 ## Current Phase 3 implementation
@@ -79,3 +79,15 @@ Admin auth; source validation; public/private source parsing; mock channel resol
 
 - The scan adapter also captures Telegram's account-scoped channel access hash. The Admin Add action stores it in the private Supabase source-mapping columns / book-volume JSON. The public catalog strips it; browser playback sends only the peer ID.
 - The Worker loads the access hash server-side from the matching source-mapped row, builds `Api.InputPeerChannel`, then fetches the exact message. This avoids relying on a warm in-memory entity cache after Worker isolate restarts.
+
+
+## 2026-12-11 continuation — lifecycle and verification hardening
+
+- Removed the isolate-global MTProto client promise/config fingerprint. Every scan or source-message lookup now creates a fresh authorized client for that request.
+- Scan requests disconnect their owned client in a `finally` path, including Telegram lookup and metadata-normalization failures.
+- Source-message resolution returns explicit client ownership to the playback handler. The playback handler disconnects after HEAD/early errors, iterator startup failure, completed GET/Range transfer, premature source termination, or client cancellation.
+- Failed authorization attempts disconnect the newly created client before returning the sanitized authorization error.
+- Added injectable client-factory regression tests for fresh-per-call creation, scan cleanup, lookup-failure cleanup, and unauthorized-session cleanup.
+- Replaced the success response's misleading `liveScanVerified: true` claim with `liveScanPerformed: true`. This indicates the endpoint completed a live adapter call when configured; it does not claim independent production verification.
+- CI for the hardening commit is running; results will be recorded only after GitHub Actions completes.
+- No production deployment, secrets/bindings changes, Supabase migration, R2 lifecycle change, HJ Files runtime dependency, Telegram media operation, or Episode Analytics change was made.
