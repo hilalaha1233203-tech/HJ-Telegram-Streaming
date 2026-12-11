@@ -96,11 +96,6 @@ const BASE_MEDIA = {
       episode_number: 1,
       number: 1,
       telegram_source_peer_id: "-100123456",
-      telegram_source_access_hash: "987654321",
-      telegram_source_document_id: "7654321",
-      telegram_source_file_size: 10,
-      telegram_source_mime_type: "audio/mpeg",
-      telegram_source_file_name: "track.mp3",
     },
     body: new TextEncoder().encode("abcdefghij"),
   },
@@ -125,11 +120,6 @@ const BASE_MEDIA = {
       episode_number: 2,
       number: 2,
       telegram_source_peer_id: "-100123456",
-      telegram_source_access_hash: "987654321",
-      telegram_source_document_id: "7654321",
-      telegram_source_file_size: 10,
-      telegram_source_mime_type: "audio/mpeg",
-      telegram_source_file_name: "track.mp3",
     },
     body: new TextEncoder().encode("abcdefghij"),
   },
@@ -173,9 +163,10 @@ const state = {
   media: new Map(),
   chunks: new Map(),
   streamingSources: [],
+  sourceMappings: new Map(),
   fileMap: new Map(),
   nextMessageId: 9001,
-  calls: { getFile: 0, file: 0, sendDocument: 0 },
+  calls: { getFile: 0, file: 0, sendDocument: 0, privateMappingApiKeys: [] },
 };
 
 function cloneBaseMedia() {
@@ -218,9 +209,13 @@ function resetState() {
   state.media = cloneBaseMedia();
   state.chunks = new Map();
   state.streamingSources = [];
+  state.sourceMappings = new Map([
+    ["audio:-100123456:907", { source_access_hash: "987654321", document_id: "7654321", file_size: 10, mime_type: "audio/mpeg", file_name: "track.mp3" }],
+    ["audio:-100123456:908", { source_access_hash: "987654321", document_id: "7654321", file_size: 10, mime_type: "audio/mpeg", file_name: "track.mp3" }],
+  ]);
   state.fileMap = new Map();
   state.nextMessageId = 9001;
-  state.calls = { getFile: 0, file: 0, sendDocument: 0 };
+  state.calls = { getFile: 0, file: 0, sendDocument: 0, privateMappingApiKeys: [] };
 
   for (const item of state.media.values()) {
     state.fileMap.set(item.index.file_id, {
@@ -292,6 +287,15 @@ async function fakeFetch(input, options = {}) {
       if (originalId) rows = rows.filter((row) => Number(row.original_telegram_message_id) === Number(originalId));
       rows.sort((a, b) => Number(a.part_index) - Number(b.part_index));
       return json(rows);
+    }
+
+    if (path === "/rest/v1/telegram_source_mappings") {
+      const mediaKind = String(url.searchParams.get("media_kind") || "").replace(/^eq\./, "");
+      const sourcePeerId = String(url.searchParams.get("source_peer_id") || "").replace(/^eq\./, "");
+      const messageId = Number(String(url.searchParams.get("message_id") || "").replace(/^eq\./, ""));
+      state.calls.privateMappingApiKeys.push(options.headers?.apikey || options.headers?.get?.("apikey") || "");
+      const row = state.sourceMappings.get(mediaKind + ":" + sourcePeerId + ":" + messageId);
+      return json(row ? [row] : []);
     }
 
     if (path === "/rest/v1/telegram_media_index") {
@@ -1397,7 +1401,14 @@ describe("Phase 4 MTProto on-demand R2 cache", () => {
   it("does not let a cached premium episode bypass entitlement checks", async () => {
     const bytes = new TextEncoder().encode("abcdefghij");
     const fake = resolverFor(bytes, { messageId: 908 });
-    const row = state.media.get("audio:908").policy;
+    const row = {
+      ...state.media.get("audio:908").policy,
+      telegram_source_access_hash: "987654321",
+      telegram_source_document_id: "7654321",
+      telegram_source_file_size: 10,
+      telegram_source_mime_type: "audio/mpeg",
+      telegram_source_file_name: "track.mp3",
+    };
     const seeded = await serveMtprotoMediaFromR2(
       new Request("https://worker.test/audio/message/908?source_peer_id=-100123456"),
       env,
