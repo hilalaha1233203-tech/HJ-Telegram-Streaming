@@ -1390,7 +1390,7 @@ describe("Phase 4 MTProto on-demand R2 cache", () => {
       throw new Error("oversized source must be rejected before MTProto");
     });
     const response = await serve(904, policy(904, {
-      telegram_source_file_size: 5 * 1024 * 1024 * 1024 + 1,
+      telegram_source_file_size: (5 * 1024 * 1024 * 1024) - (5 * 1024 * 1024) + 1,
     }), resolver);
     expect(response.status).toBe(413);
     await expect(response.json()).resolves.toMatchObject({ error: "MTPROTO_R2_SINGLE_PUT_LIMIT" });
