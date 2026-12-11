@@ -442,11 +442,36 @@ function isProtectedPolicy(row) {
   );
 }
 
+async function attachPrivateTelegramSourceMapping(env, kind, messageId, sourcePeerId, row) {
+  if (!row || !sourcePeerId) return { row, error: null };
+  try {
+    const params = new URLSearchParams({
+      select: "source_access_hash",
+      media_kind: "eq." + String(kind),
+      source_peer_id: "eq." + String(sourcePeerId),
+      message_id: "eq." + String(messageId),
+      limit: "1",
+    });
+    const mappings = await supabaseJson(
+      env,
+      "/rest/v1/telegram_source_mappings?" + params.toString(),
+      mediaIndexKey(env)
+    );
+    const mapping = Array.isArray(mappings) ? mappings[0] || null : null;
+    return {
+      row: { ...row, telegram_source_access_hash: String(mapping?.source_access_hash || "") },
+      error: null,
+    };
+  } catch (error) {
+    return { row: null, error };
+  }
+}
+
 async function lookupMediaPolicy(env, kind, messageId, sourcePeerId = '') {
   if (kind === "document" && sourcePeerId) {
     try {
       const volumeParams = new URLSearchParams({
-        select: "id,access_type,available,volumes,telegram_message_id,telegram_source_peer_id,telegram_source_access_hash",
+        select: "id,access_type,available,volumes,telegram_message_id,telegram_source_peer_id",
         volumes: "cs." + JSON.stringify([{
           telegramMessageId: Number(messageId),
           telegramSourcePeerId: String(sourcePeerId),
@@ -464,14 +489,11 @@ async function lookupMediaPolicy(env, kind, messageId, sourcePeerId = '') {
           Number(volume?.telegramMessageId) === Number(messageId) &&
           String(volume?.telegramSourcePeerId || '') === String(sourcePeerId)
         );
-        return {
-          row: { ...bookRow, telegram_source_access_hash: String(matchedVolume?.telegramSourceAccessHash || '') },
-          error: null,
-        };
+        return attachPrivateTelegramSourceMapping(env, kind, messageId, sourcePeerId, bookRow);
       }
 
       const topLevelParams = new URLSearchParams({
-        select: "id,access_type,available,telegram_message_id,telegram_source_peer_id,telegram_source_access_hash",
+        select: "id,access_type,available,telegram_message_id,telegram_source_peer_id",
         telegram_message_id: "eq." + String(messageId),
         telegram_source_peer_id: "eq." + String(sourcePeerId),
         limit: "1",
@@ -481,7 +503,13 @@ async function lookupMediaPolicy(env, kind, messageId, sourcePeerId = '') {
         "/rest/v1/books?" + topLevelParams.toString(),
         publicKey(env)
       );
-      return { row: Array.isArray(topLevelRows) ? topLevelRows[0] || null : null, error: null };
+      return attachPrivateTelegramSourceMapping(
+        env,
+        kind,
+        messageId,
+        sourcePeerId,
+        Array.isArray(topLevelRows) ? topLevelRows[0] || null : null
+      );
     } catch (error) {
       return { row: null, error };
     }
@@ -496,9 +524,9 @@ async function lookupMediaPolicy(env, kind, messageId, sourcePeerId = '') {
 
   const select =
     kind === "video"
-      ? "id,video_story_id,access_type,available,number,telegram_source_peer_id,telegram_source_access_hash"
+      ? "id,video_story_id,access_type,available,number,telegram_source_peer_id"
       : kind === "audio"
-        ? "id,story_id,access_type,available,episode_number,number,telegram_source_peer_id,telegram_source_access_hash"
+        ? "id,story_id,access_type,available,episode_number,number,telegram_source_peer_id"
         : "id,access_type";
 
   const params = new URLSearchParams({
@@ -514,10 +542,13 @@ async function lookupMediaPolicy(env, kind, messageId, sourcePeerId = '') {
       "/rest/v1/" + table + "?" + params.toString(),
       publicKey(env)
     );
-    return {
-      row: Array.isArray(rows) ? rows[0] || null : null,
-      error: null,
-    };
+    return attachPrivateTelegramSourceMapping(
+      env,
+      kind,
+      messageId,
+      sourcePeerId,
+      Array.isArray(rows) ? rows[0] || null : null
+    );
   } catch (error) {
     return { row: null, error };
   }
