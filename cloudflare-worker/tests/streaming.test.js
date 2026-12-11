@@ -1275,7 +1275,7 @@ describe("Phase 4 MTProto on-demand R2 cache", () => {
       attributes: [{ className: "DocumentAttributeFilename", fileName: "track.mp3" }],
     };
     const message = {
-      id: 901,
+      id: overrides.messageId || 901,
       file: { size: overrides.fileSize || bytes.byteLength },
       media: { document },
     };
@@ -1336,7 +1336,7 @@ describe("Phase 4 MTProto on-demand R2 cache", () => {
 
   it("rejects stale Telegram document identity and disconnects the source client", async () => {
     const bytes = new TextEncoder().encode("abcdefghij");
-    const fake = resolverFor(bytes, { documentId: "9999999" });
+    const fake = resolverFor(bytes, { messageId: 903, documentId: "9999999" });
     const response = await serve(903, policy(903), fake.resolver);
     expect(response.status).toBe(409);
     await expect(response.json()).resolves.toMatchObject({ error: "TELEGRAM_SOURCE_METADATA_STALE" });
@@ -1357,7 +1357,7 @@ describe("Phase 4 MTProto on-demand R2 cache", () => {
 
   it("does not publish an R2 object when the MTProto stream ends before the indexed size", async () => {
     const shortBytes = new TextEncoder().encode("short");
-    const fake = resolverFor(shortBytes);
+    const fake = resolverFor(shortBytes, { messageId: 905, documentSize: 10, fileSize: 10 });
     const response = await serve(905, policy(905), fake.resolver);
     expect(response.status).toBe(422);
     await expect(response.json()).resolves.toMatchObject({ error: "TELEGRAM_SOURCE_SIZE_MISMATCH" });
@@ -1368,7 +1368,7 @@ describe("Phase 4 MTProto on-demand R2 cache", () => {
 
   it("coalesces concurrent cache misses within the same Worker isolate", async () => {
     const bytes = new TextEncoder().encode("abcdefghij");
-    const fake = resolverFor(bytes);
+    const fake = resolverFor(bytes, { messageId: 906 });
     const [first, second] = await Promise.all([
       serve(906, policy(906), fake.resolver),
       serve(906, policy(906), fake.resolver),
