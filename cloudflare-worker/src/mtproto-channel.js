@@ -37,11 +37,12 @@ export async function disconnectMtprotoClient(client) {
 export async function getAuthorizedMtprotoClient(
   env,
   clientFactory = (session, apiId, apiHash, options) =>
-    new TelegramClient(session, apiId, apiHash, options)
+    new TelegramClient(session, apiId, apiHash, options),
+  sessionFactory = (session) => new sessions.StringSession(session)
 ) {
   const config = getTelegramConfig(env);
   const client = clientFactory(
-    new sessions.StringSession(config.session),
+    sessionFactory(config.session),
     config.apiId,
     config.apiHash,
     {
@@ -102,7 +103,7 @@ function matchesMediaType(metadata, type) {
   return false;
 }
 
-export async function scanTelegramChannel({ env, source, type = "audio", limit = 100, offsetId = 0, clientOverride, clientFactory } = {}) {
+export async function scanTelegramChannel({ env, source, type = "audio", limit = 100, offsetId = 0, clientOverride, clientFactory, sessionFactory } = {}) {
   const normalizedSource = normalizeTelegramChannelSource(source);
   if (!normalizedSource) {
     const error = new Error("Invalid Telegram channel source.");
@@ -118,7 +119,7 @@ export async function scanTelegramChannel({ env, source, type = "audio", limit =
   const safeLimit = Math.min(100, Math.max(1, Number(limit) || 100));
   const safeOffset = Math.max(0, Number(offsetId) || 0);
   const ownsClient = !clientOverride;
-  const client = clientOverride || await getAuthorizedMtprotoClient(env, clientFactory);
+  const client = clientOverride || await getAuthorizedMtprotoClient(env, clientFactory, sessionFactory);
   try {
     const entity = await client.getEntity(normalizedSource.value);
     const sourcePeerId = normalizeTelegramPeerId(entity?.id ?? entity?.channelId);
@@ -128,7 +129,7 @@ export async function scanTelegramChannel({ env, source, type = "audio", limit =
       error.code = "TELEGRAM_CHANNEL_PEER_ID_UNAVAILABLE";
       throw error;
     }
-    if (!/^-?\\d+$/.test(sourceAccessHash) || sourceAccessHash === "0") {
+    if (!/^-?\d+$/.test(sourceAccessHash) || sourceAccessHash === "0") {
       const error = new Error("Telegram did not return the account-scoped channel access hash.");
       error.code = "TELEGRAM_CHANNEL_ACCESS_HASH_UNAVAILABLE";
       throw error;
@@ -183,7 +184,7 @@ export async function resolveTelegramSourceMessage({ env, sourcePeerId, sourceAc
   const peerId = normalizeTelegramPeerId(sourcePeerId);
   const accessHash = String(sourceAccessHash || "").trim();
   const id = Number(messageId);
-  if (!peerId || !/^-?\\d+$/.test(accessHash) || accessHash === "0" || !Number.isSafeInteger(id) || id <= 0) {
+  if (!peerId || !/^-?\d+$/.test(accessHash) || accessHash === "0" || !Number.isSafeInteger(id) || id <= 0) {
     const error = new Error("Invalid Telegram source peer, access hash or message ID.");
     error.code = "INVALID_TELEGRAM_SOURCE_IDENTITY";
     throw error;
