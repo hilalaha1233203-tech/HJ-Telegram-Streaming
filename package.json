@@ -23,6 +23,7 @@
   },
   "overrides": {
     "body-parser": "^2.4.0",
-    "proxy-addr": "^2.0.8"
+    "proxy-addr": "^2.0.8",
+    "ip-address": "^10.7.4"
   }
 }
