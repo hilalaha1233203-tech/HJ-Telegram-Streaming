@@ -2776,7 +2776,13 @@ export async function serveMtprotoMediaFromR2(request, env, kind, messageId, sou
       : code === "TELEGRAM_SOURCE_SIZE_MISMATCH" ? 422
       : code === "MTPROTO_R2_SINGLE_PUT_LIMIT" ? 413
       : 502;
-    logFailure("failure", error, { phase: "mtproto-r2-cache-fill", kind, messageId, code: code || "MTPROTO_R2_CACHE_FILL_FAILED" });
+    logEvent("failure", {
+      phase: "mtproto-r2-cache-fill",
+      kind,
+      messageId,
+      code: code || "MTPROTO_R2_CACHE_FILL_FAILED",
+      errorName: String(error?.name || "Error").slice(0, 40),
+    });
     const detail = code === "MTPROTO_CONFIG_MISSING"
       ? "Telegram MTProto credentials and authorized session are not configured."
       : code === "MTPROTO_SESSION_NOT_AUTHORIZED"
