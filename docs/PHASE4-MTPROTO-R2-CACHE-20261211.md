@@ -25,7 +25,7 @@ Status: **PRIVATE-MAPPING R2 IMPLEMENTATION + AUTOMATED CI VERIFIED; LIVE TELEGR
 
 ## Explicit size and plan limits
 
-- This implementation uses R2 single-PUT uploads only and rejects files above 5 GiB with `MTPROTO_R2_SINGLE_PUT_LIMIT`. Multipart upload is not implemented.
+- This implementation uses R2 single-PUT uploads only and rejects files above 4.995 GiB (5 GiB minus 5 MiB) with `MTPROTO_R2_SINGLE_PUT_LIMIT`. Multipart upload is not implemented.
 - Existing `streaming-cache/` lifecycle expiry is 172800 seconds (2 days); no lifecycle rule was changed.
 - Cloudflare Workers Free currently documents a 10 ms CPU-time limit per request. Streaming network waits do not count as CPU, but Teleproto parsing/encryption and R2 stream processing still require real runtime measurements.
 - Cloudflare R2 Free currently includes 10 GB-month storage, 1 million Class A operations, and 10 million Class B operations; internet egress is free. The account's actual storage/operation consumption is not visible to repository CI, so Free-tier feasibility is not verified.
