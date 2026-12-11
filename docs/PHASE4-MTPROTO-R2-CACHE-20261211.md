@@ -16,7 +16,8 @@ Status: **IMPLEMENTATION ADDED; CI PENDING; LIVE TELEGRAM / FREE-PLAN RUNTIME NO
 
 ## Explicit size and plan limits
 
-- This implementation uses R2 single-PUT uploads only and rejects files above 5 GiB with `MTPROTO_R2_SINGLE_PUT_LIMIT`. Multipart upload is not implemented.
+- This implementation uses R2 single-PUT uploads only and rejects files above 4.995 GiB (5 GiB minus 5 MiB) with `MTPROTO_R2_SINGLE_PUT_LIMIT`. Multipart upload is not implemented.
+- Cloudflare's current R2 Free tier includes 10 GB-month storage, 1 million Class A operations, and 10 million Class B operations; internet egress is free. The account's actual storage/operation consumption is not visible to this repository audit, so the Free-tier budget is not verified.
 - Existing `streaming-cache/` lifecycle expiry is 172800 seconds (2 days); no lifecycle rule was changed.
 - Cloudflare Workers Free currently documents a 10 ms CPU-time limit per request. Streaming network waits do not count as CPU, but Teleproto parsing/encryption and R2 stream processing still require real runtime measurements.
 - The account's current R2 storage, operation, and Workers usage are not visible from repository CI; Free-plan feasibility is therefore not verified.
