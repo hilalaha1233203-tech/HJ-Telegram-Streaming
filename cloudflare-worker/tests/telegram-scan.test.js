@@ -57,6 +57,7 @@ describe("MTProto channel scan adapter", () => {
           message: "Episode 40",
           media: {
             document: {
+              id: 555n,
               mimeType: "audio/mpeg",
               size: 1024,
               attributes: [
@@ -84,6 +85,7 @@ describe("MTProto channel scan adapter", () => {
     expect(page.messages).toHaveLength(1);
     expect(page.messages[0]).toMatchObject({
       messageId: 40,
+      documentId: "555",
       sourcePeerId: "-100123456",
       sourceAccessHash: "987654",
       fileName: "episode-40.mp3",
