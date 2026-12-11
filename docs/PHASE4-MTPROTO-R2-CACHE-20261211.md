@@ -1,6 +1,6 @@
 # Phase 4 — MTProto on-demand R2 cache
 
-Status: **IMPLEMENTATION PORTED TO PRIVATE-MAPPING BRANCH; CI PENDING; LIVE TELEGRAM / FREE-PLAN RUNTIME NOT VERIFIED.**
+Status: **PRIVATE-MAPPING R2 IMPLEMENTATION + AUTOMATED CI VERIFIED; LIVE TELEGRAM / FREE-PLAN RUNTIME NOT VERIFIED.**
 
 ## Private mapping contract
 
@@ -42,6 +42,12 @@ Status: **IMPLEMENTATION PORTED TO PRIVATE-MAPPING BRANCH; CI PENDING; LIVE TELE
 - In-isolate concurrent miss coalescing.
 - Premium entitlement denial even when a matching R2 object is already cached.
 - Service-role-only private mapping lookup; public content rows do not contain the access hash or cache metadata.
+
+## Verification
+
+- GitHub Actions run [#48699157538](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/actions/runs/48699157538) on commit `8945116e967699e6dc6206b8f4d4eef2ca97c3bb`: **SUCCESS**.
+- 45 Worker integration tests passed; Teleproto bundle/syntax checks, Wrangler dry-run (3.6 MiB upload, 443.6 KiB gzip), and the containerless source guard passed.
+- The live Telegram status and CORS steps were informational checks against the existing deployed Worker; they do not prove MTProto session authorization, channel scanning, or real playback.
 
 ## Safety
 
