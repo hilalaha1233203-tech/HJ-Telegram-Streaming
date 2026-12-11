@@ -114,9 +114,10 @@ const state = {
   media: new Map(),
   chunks: new Map(),
   streamingSources: [],
+  sourceMappings: new Map(),
   fileMap: new Map(),
   nextMessageId: 9001,
-  calls: { getFile: 0, file: 0, sendDocument: 0 },
+  calls: { getFile: 0, file: 0, sendDocument: 0, privateMappingApiKeys: [] },
 };
 
 function cloneBaseMedia() {
@@ -159,9 +160,10 @@ function resetState() {
   state.media = cloneBaseMedia();
   state.chunks = new Map();
   state.streamingSources = [];
+  state.sourceMappings = new Map();
   state.fileMap = new Map();
   state.nextMessageId = 9001;
-  state.calls = { getFile: 0, file: 0, sendDocument: 0 };
+  state.calls = { getFile: 0, file: 0, sendDocument: 0, privateMappingApiKeys: [] };
 
   for (const item of state.media.values()) {
     state.fileMap.set(item.index.file_id, {
@@ -233,6 +235,15 @@ async function fakeFetch(input, options = {}) {
       if (originalId) rows = rows.filter((row) => Number(row.original_telegram_message_id) === Number(originalId));
       rows.sort((a, b) => Number(a.part_index) - Number(b.part_index));
       return json(rows);
+    }
+
+    if (path === "/rest/v1/telegram_source_mappings") {
+      const mediaKind = String(url.searchParams.get("media_kind") || "").replace(/^eq\./, "");
+      const sourcePeerId = String(url.searchParams.get("source_peer_id") || "").replace(/^eq\./, "");
+      const messageId = Number(String(url.searchParams.get("message_id") || "").replace(/^eq\./, ""));
+      state.calls.privateMappingApiKeys.push(options.headers?.get?.("apikey") || "");
+      const row = state.sourceMappings.get(mediaKind + ":" + sourcePeerId + ":" + messageId);
+      return json(row ? [row] : []);
     }
 
     if (path === "/rest/v1/telegram_media_index") {
@@ -445,7 +456,7 @@ describe("Phase 3 admin channel scan contract", () => {
 describe("Phase 3 channel-pinned playback guard", () => {
   it("uses the original source peer and refuses to fall back to message-ID-only playback", async () => {
     state.media.get("audio:101").policy.telegram_source_peer_id = "-100123456";
-    state.media.get("audio:101").policy.telegram_source_access_hash = "987654";
+    state.sourceMappings.set("audio:-100123456:101", { source_access_hash: "987654" });
     const response = await request("/audio/message/101?source_peer_id=-100123456", {
       headers: { Origin: ORIGIN },
     });
