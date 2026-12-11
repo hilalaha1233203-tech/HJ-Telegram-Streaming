@@ -6,9 +6,6 @@ import {
   normalizeTelegramScanMessage,
 } from "./telegram-scan.js";
 
-let clientPromise = null;
-let clientConfigFingerprint = "";
-
 function envValue(env, ...names) {
   for (const name of names) {
     const value = String(env?.[name] ?? "").trim();
@@ -29,38 +26,43 @@ function getTelegramConfig(env) {
   return { apiId, apiHash, session };
 }
 
-export async function getAuthorizedMtprotoClient(env) {
-  const config = getTelegramConfig(env);
-  const fingerprint = [config.apiId, config.apiHash, config.session].join(":");
-  if (!clientPromise || clientConfigFingerprint !== fingerprint) {
-    clientConfigFingerprint = fingerprint;
-    clientPromise = (async () => {
-      const client = new TelegramClient(
-        new sessions.StringSession(config.session),
-        config.apiId,
-        config.apiHash,
-        {
-          connectionRetries: 1,
-          reconnectRetries: 1,
-          autoReconnect: true,
-          timeout: 15000,
-        }
-      );
-      await client.connect();
-      if (!(await client.isUserAuthorized())) {
-        try { await client.disconnect(); } catch {}
-        const error = new Error("The configured MTProto session is not authorized.");
-        error.code = "MTPROTO_SESSION_NOT_AUTHORIZED";
-        throw error;
-      }
-      return client;
-    })().catch((error) => {
-      clientPromise = null;
-      clientConfigFingerprint = "";
-      throw error;
-    });
+export async function disconnectMtprotoClient(client) {
+  try {
+    await client?.disconnect?.();
+  } catch {
+    // Cleanup is best-effort; never expose Telegram transport details.
   }
-  return clientPromise;
+}
+
+export async function getAuthorizedMtprotoClient(
+  env,
+  clientFactory = (session, apiId, apiHash, options) =>
+    new TelegramClient(session, apiId, apiHash, options)
+) {
+  const config = getTelegramConfig(env);
+  const client = clientFactory(
+    new sessions.StringSession(config.session),
+    config.apiId,
+    config.apiHash,
+    {
+      connectionRetries: 1,
+      reconnectRetries: 1,
+      autoReconnect: true,
+      timeout: 15000,
+    }
+  );
+  try {
+    await client.connect();
+    if (!(await client.isUserAuthorized())) {
+      const error = new Error("The configured MTProto session is not authorized.");
+      error.code = "MTPROTO_SESSION_NOT_AUTHORIZED";
+      throw error;
+    }
+    return client;
+  } catch (error) {
+    await disconnectMtprotoClient(client);
+    throw error;
+  }
 }
 
 function telegramDateSeconds(value) {
@@ -115,79 +117,91 @@ export async function scanTelegramChannel({ env, source, type = "audio", limit =
 
   const safeLimit = Math.min(100, Math.max(1, Number(limit) || 100));
   const safeOffset = Math.max(0, Number(offsetId) || 0);
+  const ownsClient = !clientOverride;
   const client = clientOverride || await getAuthorizedMtprotoClient(env);
-  const entity = await client.getEntity(normalizedSource.value);
-  const sourcePeerId = normalizeTelegramPeerId(entity?.id ?? entity?.channelId);
-  const sourceAccessHash = String(entity?.accessHash ?? entity?.access_hash ?? '').trim();
-  if (!sourcePeerId) {
-    const error = new Error("Telegram did not resolve this source to a channel peer ID.");
-    error.code = "TELEGRAM_CHANNEL_PEER_ID_UNAVAILABLE";
-    throw error;
-  }
-  if (!/^-?\d+$/.test(sourceAccessHash) || sourceAccessHash === '0') {
-    const error = new Error("Telegram did not return the account-scoped channel access hash.");
-    error.code = "TELEGRAM_CHANNEL_ACCESS_HASH_UNAVAILABLE";
-    throw error;
-  }
+  try {
+    const entity = await client.getEntity(normalizedSource.value);
+    const sourcePeerId = normalizeTelegramPeerId(entity?.id ?? entity?.channelId);
+    const sourceAccessHash = String(entity?.accessHash ?? entity?.access_hash ?? "").trim();
+    if (!sourcePeerId) {
+      const error = new Error("Telegram did not resolve this source to a channel peer ID.");
+      error.code = "TELEGRAM_CHANNEL_PEER_ID_UNAVAILABLE";
+      throw error;
+    }
+    if (!/^-?\\d+$/.test(sourceAccessHash) || sourceAccessHash === "0") {
+      const error = new Error("Telegram did not return the account-scoped channel access hash.");
+      error.code = "TELEGRAM_CHANNEL_ACCESS_HASH_UNAVAILABLE";
+      throw error;
+    }
 
-  const params = { limit: safeLimit };
-  if (safeOffset > 0) params.offsetId = safeOffset;
-  const telegramMessages = await client.getMessages(entity, params);
-  const filtered = [];
+    const params = { limit: safeLimit };
+    if (safeOffset > 0) params.offsetId = safeOffset;
+    const telegramMessages = await client.getMessages(entity, params);
+    const filtered = [];
 
-  for (const message of Array.isArray(telegramMessages) ? telegramMessages : []) {
-    const metadata = getDocumentMetadata(message);
-    if (!metadata || !matchesMediaType(metadata, type)) continue;
-    filtered.push(normalizeTelegramScanMessage({
-      id: message.id,
+    for (const message of Array.isArray(telegramMessages) ? telegramMessages : []) {
+      const metadata = getDocumentMetadata(message);
+      if (!metadata || !matchesMediaType(metadata, type)) continue;
+      filtered.push(normalizeTelegramScanMessage({
+        id: message.id,
+        sourcePeerId,
+        sourceAccessHash,
+        document: metadata.document,
+        fileName: metadata.fileName,
+        mimeType: metadata.mimeType,
+        size: metadata.size,
+        duration: metadata.duration,
+        width: metadata.width,
+        height: metadata.height,
+        date: telegramDateSeconds(message.date),
+        caption: message.message || "",
+        audioTitle: metadata.audioTitle,
+        performer: metadata.performer,
+      }));
+    }
+
+    const page = buildTelegramScanPage(filtered, safeLimit, (Array.isArray(telegramMessages) ? telegramMessages.length : 0) >= safeLimit, telegramMessages);
+    return {
+      ...page,
       sourcePeerId,
       sourceAccessHash,
-      document: metadata.document,
-      fileName: metadata.fileName,
-      mimeType: metadata.mimeType,
-      size: metadata.size,
-      duration: metadata.duration,
-      width: metadata.width,
-      height: metadata.height,
-      date: telegramDateSeconds(message.date),
-      caption: message.message || "",
-      audioTitle: metadata.audioTitle,
-      performer: metadata.performer,
-    }));
+      source: normalizedSource.value,
+      scannedCount: filtered.length,
+    };
+  } finally {
+    if (ownsClient) await disconnectMtprotoClient(client);
   }
-
-  const page = buildTelegramScanPage(filtered, safeLimit, (Array.isArray(telegramMessages) ? telegramMessages.length : 0) >= safeLimit, telegramMessages);
-  return {
-    ...page,
-    sourcePeerId,
-    sourceAccessHash,
-    source: normalizedSource.value,
-    scannedCount: filtered.length,
-  };
 }
 
 export function resetMtprotoClientForTests() {
-  clientPromise = null;
-  clientConfigFingerprint = "";
+  // Kept as a compatibility export; clients are no longer cached between requests.
 }
+
+
 
 export async function resolveTelegramSourceMessage({ env, sourcePeerId, sourceAccessHash, messageId, clientOverride } = {}) {
   const peerId = normalizeTelegramPeerId(sourcePeerId);
-  const accessHash = String(sourceAccessHash || '').trim();
+  const accessHash = String(sourceAccessHash || "").trim();
   const id = Number(messageId);
-  if (!peerId || !/^-?\d+$/.test(accessHash) || accessHash === '0' || !Number.isSafeInteger(id) || id <= 0) {
+  if (!peerId || !/^-?\\d+$/.test(accessHash) || accessHash === "0" || !Number.isSafeInteger(id) || id <= 0) {
     const error = new Error("Invalid Telegram source peer, access hash or message ID.");
     error.code = "INVALID_TELEGRAM_SOURCE_IDENTITY";
     throw error;
   }
+  const ownsClient = !clientOverride;
   const client = clientOverride || await getAuthorizedMtprotoClient(env);
-  const rawChannelId = BigInt(peerId.slice(4));
-  const inputPeer = new Api.InputPeerChannel({
-    channelId: rawChannelId,
-    accessHash: BigInt(accessHash),
-  });
-  const messages = await client.getMessages(inputPeer, { ids: [id] });
-  const message = Array.isArray(messages) ? messages[0] : null;
-  if (!message || Number(message.id) !== id || !message.file) return null;
-  return { client, entity: inputPeer, message };
+  try {
+    const rawChannelId = BigInt(peerId.slice(4));
+    const inputPeer = new Api.InputPeerChannel({
+      channelId: rawChannelId,
+      accessHash: BigInt(accessHash),
+    });
+    const messages = await client.getMessages(inputPeer, { ids: [id] });
+    const candidate = Array.isArray(messages) ? messages[0] : null;
+    const message = candidate && Number(candidate.id) === id && candidate.file ? candidate : null;
+    return { client, entity: inputPeer, message, ownsClient };
+  } catch (error) {
+    if (ownsClient) await disconnectMtprotoClient(client);
+    throw error;
+  }
 }
