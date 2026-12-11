@@ -1,6 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { buildTelegramScanPage, normalizeTelegramChannelSource, normalizeTelegramPeerId, normalizeTelegramScanMessage } from "../src/telegram-scan.js";
-import { scanTelegramChannel } from "../src/mtproto-channel.js";
+import { getAuthorizedMtprotoClient, scanTelegramChannel, resolveTelegramSourceMessage } from "../src/mtproto-channel.js";
 
 describe("Telegram channel source mapping", () => {
   it("normalizes public usernames and links to a stable key", () => {
@@ -132,3 +132,85 @@ describe("MTProto channel scan adapter", () => {
     expect(String(requestedPeer.accessHash)).toBe("987654");
     expect(result.message).toBe(message);
   });
+
+
+describe("MTProto request-scoped client lifecycle", () => {
+  const credentials = {
+    TELEGRAM_API_ID: "12345",
+    TELEGRAM_API_HASH: "test-api-hash",
+    TELEGRAM_SESSION: "test-session",
+  };
+
+  function makeAuthorizedClient(overrides = {}) {
+    return {
+      connect: vi.fn(async () => {}),
+      isUserAuthorized: vi.fn(async () => true),
+      disconnect: vi.fn(async () => {}),
+      getEntity: vi.fn(async () => ({ id: 123456, accessHash: 987654n })),
+      getMessages: vi.fn(async () => [{
+        id: 40,
+        date: new Date("2026-12-08T10:00:00Z"),
+        media: { document: { mimeType: "audio/mpeg", size: 1024, attributes: [] } },
+      }]),
+      ...overrides,
+    };
+  }
+
+  it("creates a fresh authorized client instead of reusing isolate-global state", async () => {
+    const clients = [];
+    const factory = vi.fn(() => {
+      const client = makeAuthorizedClient();
+      clients.push(client);
+      return client;
+    });
+
+    const first = await getAuthorizedMtprotoClient(credentials, factory);
+    const second = await getAuthorizedMtprotoClient(credentials, factory);
+
+    expect(factory).toHaveBeenCalledTimes(2);
+    expect(first).toBe(clients[0]);
+    expect(second).toBe(clients[1]);
+    expect(second).not.toBe(first);
+    expect(clients.every((client) => client.connect.mock.calls.length === 1)).toBe(true);
+  });
+
+  it("disconnects a request-owned client after a channel scan completes", async () => {
+    const client = makeAuthorizedClient();
+    const page = await scanTelegramChannel({
+      env: credentials,
+      source: "@HJStories",
+      type: "audio",
+      clientFactory: () => client,
+    });
+
+    expect(page.messages).toHaveLength(1);
+    expect(client.disconnect).toHaveBeenCalledTimes(1);
+  });
+
+  it("disconnects a request-owned client when source-message lookup fails", async () => {
+    const client = makeAuthorizedClient({
+      getMessages: vi.fn(async () => { throw new Error("simulated Telegram lookup failure"); }),
+    });
+
+    await expect(resolveTelegramSourceMessage({
+      env: credentials,
+      sourcePeerId: "-100123456",
+      sourceAccessHash: "987654",
+      messageId: 77,
+      clientFactory: () => client,
+    })).rejects.toThrow("simulated Telegram lookup failure");
+
+    expect(client.disconnect).toHaveBeenCalledTimes(1);
+  });
+
+  it("disconnects an unauthorized client before returning the authorization error", async () => {
+    const client = makeAuthorizedClient({
+      isUserAuthorized: vi.fn(async () => false),
+    });
+
+    await expect(getAuthorizedMtprotoClient(credentials, () => client))
+      .rejects.toMatchObject({ code: "MTPROTO_SESSION_NOT_AUTHORIZED" });
+
+    expect(client.disconnect).toHaveBeenCalledTimes(1);
+  });
+});
