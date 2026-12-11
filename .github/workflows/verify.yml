@@ -104,6 +104,12 @@ jobs:
           npm install --package-lock-only --ignore-scripts
           npm audit --omit=dev --audit-level=high
 
+      - name: Report Worker development dependency advisories
+        working-directory: cloudflare-worker
+        run: |
+          npm audit --json > /tmp/hj-worker-audit.json || true
+          node -e "const a=require('/tmp/hj-worker-audit.json'); console.log(JSON.stringify({metadata:a.metadata?.vulnerabilities, packages:Object.entries(a.vulnerabilities||{}).map(([name,v])=>({name,severity:v.severity,range:v.range,fixAvailable:v.fixAvailable}))},null,2))"
+
       - name: Cloudflare Worker integration tests
         working-directory: cloudflare-worker
         run: |
