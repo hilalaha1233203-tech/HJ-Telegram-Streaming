@@ -10,6 +10,7 @@ on:
       - phase2-mtproto-worker-proof-20261205
       - phase3-admin-scan-add-20261208
       - phase4-mtproto-r2-cache-20261211
+      - phase4-mtproto-r2-cache-secure-20261211
 
 jobs:
   verify:
