@@ -25,6 +25,8 @@ const DEFAULT_ALLOWED_ORIGINS = [
 ];
 
 const CONTENT_TYPES = new Set(["audio", "video", "document"]);
+const MAX_R2_SINGLE_PUT_BYTES = 5 * 1024 * 1024 * 1024;
+const mtprotoCacheFillPromises = new Map();
 const LISTENER_PATHS = new Set([
   "/listener/start",
   "/listener/heartbeat",
@@ -1054,6 +1056,66 @@ async function buildMediaDescriptor(kind, messageId, indexed, policyRow) {
       )
     ),
     fileId: String(indexed?.file_id || "").trim(),
+  };
+}
+
+async function buildMtprotoCacheDescriptor(kind, messageId, sourcePeerId, policyRow) {
+  const documentId = String(policyRow?.telegram_source_document_id || "").trim();
+  const size = Number(policyRow?.telegram_source_file_size);
+  const filename = String(policyRow?.telegram_source_file_name || "").trim();
+  const mimeType = inferMimeType({
+    mimeType: policyRow?.telegram_source_mime_type,
+    attributes: [{ className: "DocumentAttributeFilename", fileName: filename }],
+  }, kind);
+
+  if (!/^\d+$/.test(documentId) || !Number.isSafeInteger(size) || size <= 0) {
+    return { error: "TELEGRAM_SOURCE_METADATA_INCOMPLETE" };
+  }
+  if (size > MAX_R2_SINGLE_PUT_BYTES) {
+    return { error: "MTPROTO_R2_SINGLE_PUT_LIMIT" };
+  }
+  if (
+    (kind === "audio" && !mimeType.startsWith("audio/")) ||
+    (kind === "video" && !mimeType.startsWith("video/")) ||
+    (kind === "document" && (mimeType.startsWith("audio/") || mimeType.startsWith("video/")))
+  ) {
+    return { error: "TELEGRAM_SOURCE_MEDIA_TYPE_MISMATCH" };
+  }
+
+  const sourceIdentity = "mtproto:" + String(sourcePeerId) + ":" + String(messageId) + ":" + documentId;
+  const contentId = Number(policyRow?.id) || 0;
+  const version = await sha256Hex([
+    "mtproto-r2-v1",
+    kind,
+    messageId,
+    sourceIdentity,
+    size,
+    mimeType,
+    filename,
+  ].join("|"));
+  const key = [
+    MEDIA_CACHE_PREFIX + "mtproto-media",
+    safeKeyPart(kind),
+    safeKeyPart(sourcePeerId),
+    String(messageId),
+    safeKeyPart(documentId),
+    String(size),
+    version,
+    "media",
+  ].join("/");
+
+  return {
+    key,
+    kind,
+    messageId: Number(messageId),
+    contentId,
+    sourceIdentity,
+    fileUniqueId: "",
+    size,
+    mimeType,
+    filename: filename || inferFilename({ attributes: [] }, kind),
+    documentId,
+    version,
   };
 }
 
