@@ -41,7 +41,7 @@ Status: **SCAN + SOURCE-PINNED PLAYBACK CODE, REQUEST-SCOPED CLIENT HARDENING, P
 
 ## Verification
 
-- Earlier lifecycle-hardening commit `89f1d7f0f93c59820a855a7753b06e2369d3af49` passed GitHub Actions run [#48696172670](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/actions/runs/48696172670), including syntax/Node compatibility, Worker integration tests, Wrangler dry-run, and the containerless source guard.
+- GitHub Actions run [#48700747882](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/actions/runs/48700747882) on the latest Phase 3 code/dependency commit passed: root production dependency audit, live informational status/CORS checks, syntax/Node compatibility, Worker integration tests, Wrangler 4.173.1 dry-run, and the containerless source guard.
 - GitHub Actions run [#48698454827](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/actions/runs/48698454827) on code commit `1ce52f05f725faf7a5880d6724d01829ea680aea`: **SUCCESS**. It passed syntax/Node compatibility, Worker integration tests, Wrangler dry-run, and the containerless source guard. The live Telegram status and CORS checks are informational only.
 - Informational live-runtime/CORS checks are not evidence of MTProto authorization.
 
