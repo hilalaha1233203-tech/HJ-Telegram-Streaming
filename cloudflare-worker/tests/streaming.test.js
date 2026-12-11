@@ -104,6 +104,35 @@ const BASE_MEDIA = {
     },
     body: new TextEncoder().encode("abcdefghij"),
   },
+  "audio:908": {
+    index: {
+      storage_chat_id: 12345,
+      telegram_message_id: 908,
+      media_kind: "audio",
+      file_id: "fid-a908",
+      file_unique_id: "uid-a908",
+      file_name: "track.mp3",
+      mime_type: "audio/mpeg",
+      file_size: 10,
+      duration: 10,
+      updated_at: "2026-12-11T00:00:00Z",
+    },
+    policy: {
+      id: 908,
+      story_id: 10,
+      access_type: "premium",
+      available: true,
+      episode_number: 2,
+      number: 2,
+      telegram_source_peer_id: "-100123456",
+      telegram_source_access_hash: "987654321",
+      telegram_source_document_id: "7654321",
+      telegram_source_file_size: 10,
+      telegram_source_mime_type: "audio/mpeg",
+      telegram_source_file_name: "track.mp3",
+    },
+    body: new TextEncoder().encode("abcdefghij"),
+  },
   "audio:404": {
     index: {
       storage_chat_id: 12345,
@@ -1363,6 +1392,31 @@ describe("Phase 4 MTProto on-demand R2 cache", () => {
     expect(head.headers.get("Content-Length")).toBe("10");
     expect(await head.text()).toBe("");
     expect(noSecondConnection).not.toHaveBeenCalled();
+  });
+
+  it("does not let a cached premium episode bypass entitlement checks", async () => {
+    const bytes = new TextEncoder().encode("abcdefghij");
+    const fake = resolverFor(bytes, { messageId: 908 });
+    const row = state.media.get("audio:908").policy;
+    const seeded = await serveMtprotoMediaFromR2(
+      new Request("https://worker.test/audio/message/908?source_peer_id=-100123456"),
+      env,
+      "audio",
+      908,
+      sourcePeerId,
+      row,
+      ORIGIN,
+      fake.resolver
+    );
+    expect(seeded.status).toBe(200);
+    const cached = await env.MEDIA_CACHE.list({ prefix: "streaming-cache/mtproto-media/audio/" });
+    expect(cached.objects.some((object) => object.key.includes("987654321"))).toBe(false);
+
+    const denied = await request("/audio/message/908?source_peer_id=-100123456", {
+      headers: { Origin: ORIGIN },
+    });
+    expect(denied.status).toBe(401);
+    expect(state.calls.getFile).toBe(0);
   });
 
   it("answers HEAD on an R2 miss without opening an MTProto session", async () => {
