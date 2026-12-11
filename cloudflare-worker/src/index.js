@@ -2622,7 +2622,21 @@ async function fillMtprotoMediaCache(env, descriptor, expected, sourcePeerId, so
       },
     });
 
-    await writeCacheAtomically(cacheBucket(env), descriptor, body, expected);
+    const fixedLength = new FixedLengthStream(descriptor.size);
+    const writePromise = writeCacheAtomically(
+      cacheBucket(env),
+      descriptor,
+      fixedLength.readable,
+      expected
+    );
+    const pipePromise = body.pipeTo(fixedLength.writable);
+    try {
+      await Promise.all([writePromise, pipePromise]);
+    } catch (error) {
+      try { await fixedLength.writable.abort(error); } catch {}
+      await Promise.allSettled([writePromise, pipePromise]);
+      throw error;
+    }
   } finally {
     await releaseClient();
   }
