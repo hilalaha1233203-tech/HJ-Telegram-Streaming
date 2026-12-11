@@ -114,9 +114,10 @@ const state = {
   media: new Map(),
   chunks: new Map(),
   streamingSources: [],
+  sourceMappings: new Map(),
   fileMap: new Map(),
   nextMessageId: 9001,
-  calls: { getFile: 0, file: 0, sendDocument: 0 },
+  calls: { getFile: 0, file: 0, sendDocument: 0, privateMappingApiKeys: [] },
 };
 
 function cloneBaseMedia() {
@@ -159,9 +160,10 @@ function resetState() {
   state.media = cloneBaseMedia();
   state.chunks = new Map();
   state.streamingSources = [];
+  state.sourceMappings = new Map();
   state.fileMap = new Map();
   state.nextMessageId = 9001;
-  state.calls = { getFile: 0, file: 0, sendDocument: 0 };
+  state.calls = { getFile: 0, file: 0, sendDocument: 0, privateMappingApiKeys: [] };
 
   for (const item of state.media.values()) {
     state.fileMap.set(item.index.file_id, {
@@ -235,6 +237,15 @@ async function fakeFetch(input, options = {}) {
       return json(rows);
     }
 
+    if (path === "/rest/v1/telegram_source_mappings") {
+      const mediaKind = String(url.searchParams.get("media_kind") || "").replace(/^eq\./, "");
+      const sourcePeerId = String(url.searchParams.get("source_peer_id") || "").replace(/^eq\./, "");
+      const messageId = Number(String(url.searchParams.get("message_id") || "").replace(/^eq\./, ""));
+      state.calls.privateMappingApiKeys.push(options.headers?.apikey || options.headers?.get?.("apikey") || "");
+      const row = state.sourceMappings.get(mediaKind + ":" + sourcePeerId + ":" + messageId);
+      return json(row ? [row] : []);
+    }
+
     if (path === "/rest/v1/telegram_media_index") {
       const rawId =
         url.searchParams.get("telegram_message_id") || "";
@@ -260,6 +271,8 @@ async function fakeFetch(input, options = {}) {
       )?.[1];
 
       if (!item) return json([]);
+      const sourcePeerId = url.searchParams.get("telegram_source_peer_id")?.replace(/^eq\./, "");
+      if (sourcePeerId && String(item.policy.telegram_source_peer_id || "") !== sourcePeerId) return json([]);
       return json([item.policy]);
     }
 
@@ -399,6 +412,87 @@ beforeEach(async () => {
 });
 
 describe("Phase 3 Cloudflare streaming worker", () => {
+
+describe("Phase 3 admin channel scan contract", () => {
+  it("rejects anonymous and non-admin channel scan requests", async () => {
+    const anonymous = await request("/telegram/scan?source=@HJStories");
+    expect(anonymous.status).toBe(401);
+    await expect(anonymous.json()).resolves.toMatchObject({ error: "UNAUTHORIZED" });
+
+    const nonAdmin = await request("/telegram/scan?source=@HJStories", {
+      headers: { Authorization: "Bearer regular-user" },
+    });
+    expect(nonAdmin.status).toBe(403);
+    await expect(nonAdmin.json()).resolves.toMatchObject({ error: "FORBIDDEN" });
+  });
+
+  it("validates channel sources and bounded cursors before the MTProto gate", async () => {
+    const invalidSource = await request("/telegram/scan?source=https://example.com/channel", {
+      headers: { Authorization: "Bearer admin" },
+    });
+    expect(invalidSource.status).toBe(400);
+    await expect(invalidSource.json()).resolves.toMatchObject({ error: "INVALID_TELEGRAM_CHANNEL_SOURCE" });
+
+    const invalidCursor = await request("/telegram/scan?source=https://t.me/HJStories&offset_id=-1", {
+      headers: { Authorization: "Bearer admin" },
+    });
+    expect(invalidCursor.status).toBe(400);
+    await expect(invalidCursor.json()).resolves.toMatchObject({ error: "INVALID_TELEGRAM_SCAN_CURSOR" });
+  });
+
+  it("returns an explicit MTProto readiness gate without querying or writing episode data", async () => {
+    const response = await request("/telegram/scan?source=https://t.me/HJStories&limit=100", {
+      headers: { Authorization: "Bearer admin" },
+    });
+    expect(response.status).toBe(503);
+    const payload = await response.json();
+    expect(payload).toMatchObject({ error: "MTPROTO_CONFIG_MISSING" });
+    expect(payload).not.toHaveProperty("liveScanVerified");
+    expect(state.calls.getFile).toBe(0);
+    expect(state.calls.sendDocument).toBe(0);
+  });
+});
+
+describe("Phase 3 channel-pinned playback guard", () => {
+  it("uses the original source peer and refuses to fall back to message-ID-only playback", async () => {
+    state.media.get("audio:101").policy.telegram_source_peer_id = "-100123456";
+    state.sourceMappings.set("audio:-100123456:101", { source_access_hash: "987654" });
+    const response = await request("/audio/message/101?source_peer_id=-100123456", {
+      headers: { Origin: ORIGIN },
+    });
+    expect(response.status).toBe(503);
+    await expect(response.json()).resolves.toMatchObject({
+      error: "MTPROTO_CONFIG_MISSING",
+    });
+    expect(state.calls.getFile).toBe(0);
+    expect(state.calls.privateMappingApiKeys).toContain(env.SUPABASE_SERVICE_ROLE_KEY);
+    expect(state.calls.privateMappingApiKeys).not.toContain(env.SUPABASE_ANON_KEY);
+  });
+
+  it("rejects malformed source peer IDs before attempting media access", async () => {
+    const response = await request("/video/message/202?source_peer_id=202", {
+      headers: { Origin: ORIGIN },
+    });
+    expect(response.status).toBe(400);
+    await expect(response.json()).resolves.toMatchObject({
+      error: "INVALID_TELEGRAM_SOURCE_PEER_ID",
+    });
+    expect(state.calls.getFile).toBe(0);
+  });
+
+  it("binds protected source-pinned tickets to the original Telegram peer ID", async () => {
+    state.media.get("audio:101").policy.telegram_source_peer_id = "-100123456";
+    state.media.get("audio:101").policy.access_type = "premium";
+    state.sourceMappings.set("audio:-100123456:101", { source_access_hash: "987654" });
+    const response = await request("/media-ticket/audio/message/101?source_peer_id=-100123456", {
+      headers: { Origin: ORIGIN, Authorization: "Bearer admin", "User-Agent": "HJ-Test/1.0" },
+    });
+    expect(response.status).toBe(200);
+    const payload = await response.json();
+    expect(payload.url).toContain("source_peer_id=-100123456");
+    expect(payload.url).toContain("ticket=");
+  });
+});
 
   it("keeps legacy media-index lookup inside HJ Web Supabase only", async () => {
     const response = await request("/audio/message/101");

@@ -7,6 +7,10 @@ on:
   pull_request:
     branches:
       - main
+      - phase2-mtproto-worker-proof-20261205
+      - phase3-admin-scan-add-20261208
+      - phase4-mtproto-r2-cache-20261211
+      - phase4-mtproto-r2-cache-secure-20261211
 
 jobs:
   verify:
@@ -23,6 +27,9 @@ jobs:
 
       - name: Install dependencies
         run: npm install
+
+      - name: Root production dependency audit
+        run: npm audit --omit=dev --audit-level=moderate
 
 
       - name: Live Telegram runtime configuration (informational until production Worker deploy)
@@ -97,7 +104,7 @@ jobs:
 
       - name: Cloudflare Worker dry run
         working-directory: cloudflare-worker
-        run: npx wrangler@4.146.0 deploy --dry-run --outdir .wrangler-dry-run
+        run: npx wrangler@4.173.1 deploy --dry-run --outdir .wrangler-dry-run
 
       - name: Cloudflare Worker containerless source guard
         working-directory: cloudflare-worker
