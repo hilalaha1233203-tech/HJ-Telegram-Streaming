@@ -45,7 +45,7 @@ Status: **PRIVATE-MAPPING R2 IMPLEMENTATION + AUTOMATED CI VERIFIED; LIVE TELEGR
 - Cache hit and Range playback without a second MTProto call.
 - HEAD on cache hit and miss without Telegram.
 - Stale document identity rejection.
-- 5 GiB single-PUT cap.
+- 4.995 GiB (5 GiB minus 5 MiB) single-PUT cap.
 - MTProto download-start failure cleanup.
 - In-isolate concurrent miss coalescing.
 - Premium entitlement denial even when a matching R2 object is already cached.
