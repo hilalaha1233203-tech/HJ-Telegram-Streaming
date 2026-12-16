@@ -3885,7 +3885,7 @@ export async function persistPrivateTelegramSourceMappings(env, type, page) {
   const sourcePeerId = String(page?.sourcePeerId || "").trim();
   const messages = Array.isArray(page?.messages) ? page.messages : [];
   if (!messages.length) return { saved: 0, metadataSaved: true };
-  if (!/^-100\\d+$/.test(sourcePeerId)) {
+  if (!/^-100\d+$/.test(sourcePeerId)) {
     throw Object.assign(new Error("Telegram scan did not produce a canonical source peer ID."), {
       code: "TELEGRAM_CHANNEL_PEER_ID_UNAVAILABLE",
     });
@@ -3895,7 +3895,7 @@ export async function persistPrivateTelegramSourceMappings(env, type, page) {
     const messageId = Number(message?.messageId);
     const sourceAccessHash = String(message?.sourceAccessHash || "").trim();
     if (!Number.isSafeInteger(messageId) || messageId <= 0 ||
-        !/^-?\\d+$/.test(sourceAccessHash) || sourceAccessHash === "0" ||
+        !/^-?\d+$/.test(sourceAccessHash) || sourceAccessHash === "0" ||
         String(message?.sourcePeerId || sourcePeerId) !== sourcePeerId) {
       throw Object.assign(new Error("Telegram scan returned an invalid private source mapping."), {
         code: "TELEGRAM_SOURCE_MAPPING_INVALID",
@@ -3910,7 +3910,7 @@ export async function persistPrivateTelegramSourceMappings(env, type, page) {
       source_peer_id: sourcePeerId,
       message_id: messageId,
       source_access_hash: sourceAccessHash,
-      document_id: /^[1-9]\\d*$/.test(documentId) ? documentId : null,
+      document_id: /^[1-9]\d*$/.test(documentId) ? documentId : null,
       file_size: Number.isSafeInteger(fileSize) && fileSize > 0 ? fileSize : null,
       mime_type: mimeType || null,
       file_name: fileName || null,
@@ -3918,7 +3918,7 @@ export async function persistPrivateTelegramSourceMappings(env, type, page) {
   });
 
   const key = mediaIndexKey(env);
-  const base = mediaIndexUrl(env).replace(/\\/+$/, "");
+  const base = mediaIndexUrl(env).replace(/\/+$/, "");
   const endpoint = base + "/rest/v1/telegram_source_mappings?on_conflict=media_kind,source_peer_id,message_id";
   const headers = {
     apikey: key,
