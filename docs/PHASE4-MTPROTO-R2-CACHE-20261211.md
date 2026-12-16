@@ -28,7 +28,7 @@ Status: **PRIVATE-MAPPING R2 IMPLEMENTATION + AUTOMATED CI VERIFIED; LIVE TELEGR
 - This implementation uses R2 single-PUT uploads only and rejects files above 4.995 GiB (5 GiB minus 5 MiB) with `MTPROTO_R2_SINGLE_PUT_LIMIT`. Multipart upload is not implemented.
 - Existing `streaming-cache/` lifecycle expiry is 172800 seconds (2 days); no lifecycle rule was changed.
 - Cloudflare Workers Free currently documents a 10 ms CPU-time limit per request. Streaming network waits do not count as CPU, but Teleproto parsing/encryption and R2 stream processing still require real runtime measurements.
-- Cloudflare R2 Free currently includes 10 GB-month storage, 1 million Class A operations, and 10 million Class B operations; internet egress is free. The account's actual storage/operation consumption is not visible to repository CI, so Free-tier feasibility is not verified.
+- Cloudflare R2 Standard Free currently includes 10 GB-month storage, 1 million Class A operations/month, 10 million Class B operations/month, and free internet egress. The account's actual monthly storage/operation consumption is not visible to repository CI, so Free-tier feasibility is not verified. Cloudflare announced a Standard storage price increase for new pay-as-you-go subscriptions on 2027-01-01 and existing subscriptions on 2027-03-15; this is not an immediate change to the current Free allowance.
 - Cross-isolate duplicate fills, very large files, slow clients, cancellation, and retry behavior still require further tests and runtime measurement.
 
 ## Read-only live R2 inspection (2026-12-11)
@@ -53,9 +53,9 @@ Status: **PRIVATE-MAPPING R2 IMPLEMENTATION + AUTOMATED CI VERIFIED; LIVE TELEGR
 
 ## Verification
 
-- GitHub Actions run [#48699157538](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/actions/runs/48699157538) on commit `8945116e967699e6dc6206b8f4d4eef2ca97c3bb`: **SUCCESS**.
-- 45 Worker integration tests passed; Teleproto bundle/syntax checks, Wrangler dry-run (3.6 MiB upload, 443.6 KiB gzip), and the containerless source guard passed.
-- The live Telegram status and CORS steps were informational checks against the existing deployed Worker; they do not prove MTProto session authorization, channel scanning, or real playback.
+- Latest GitHub Actions run [#49791504647](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/actions/runs/49791504647) on commit `9432a8b4e181e696f8e96b022efcedfbd3d3e1a6`: **SUCCESS**.
+- 46 Worker integration tests passed; root and Worker production dependency audits passed with zero reported vulnerabilities, the Worker development dependency audit also reported zero vulnerabilities, Wrangler 4.173.1 dry-run and the containerless source guard passed.
+- The live Telegram status and CORS steps are informational checks against the existing deployed Worker; they do not prove MTProto session authorization, channel scanning, or real playback.
 
 ## Safety
 
