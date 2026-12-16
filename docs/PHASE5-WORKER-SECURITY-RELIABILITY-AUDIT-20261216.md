@@ -22,7 +22,7 @@ Status: **AUTOMATED WORKER CHECKS PASS; LIVE MTProto AND FREE-PLAN RUNTIME NOT V
 - Existing `MEDIA_CACHE` binding points to `hj-groups-media`.
 - Existing APAC R2 bucket contains one approximately 455 KB public-catalog object under `streaming-cache/`; no MTProto media-cache objects exist yet.
 - Existing two-day lifecycle was not changed.
-- Bucket CORS still lists retired Voroa/Vercel origins and does not list Pages. Worker-proxy media responses use Worker CORS. Neither bucket CORS nor deployed Worker bindings were changed.
+- Bucket CORS still lists retired Voroa/Vercel origins and does not list Pages. The deployed Worker `CORS_ALLOWED_ORIGINS` binding and Pages project binding also still include the retired Voroa origin. The Phase 4 source removes Voroa from the Worker default allowlist, but the deployed environment binding overrides that default. No bucket CORS or deployed Worker/Pages binding was changed; cleanup requires owner approval.
 - The Phase 4 branch removes the retired Voroa origin from its default Worker CORS allowlist; the deployed Worker has not been updated.
 
 ## Free-plan constraints
