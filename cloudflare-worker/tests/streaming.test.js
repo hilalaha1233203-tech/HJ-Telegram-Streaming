@@ -1373,7 +1373,7 @@ describe("Phase 4 MTProto on-demand R2 cache", () => {
 
   it("uses safe inferred filenames when Telegram metadata omits a filename", async () => {
     const bytes = new TextEncoder().encode("abcdefghij");
-    const fake = resolverFor(bytes);
+    const fake = resolverFor(bytes, { messageId: 910 });
     const response = await serve(910, policy(910, { telegram_source_file_name: "" }), fake.resolver);
     expect(response.status).toBe(200);
     expect(response.headers.get("Content-Disposition")).toContain("audio.m4a");
