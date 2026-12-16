@@ -3875,6 +3875,92 @@ async function handleTelegramMessages(
   }
 }
 
+export async function persistPrivateTelegramSourceMappings(env, type, page) {
+  if (!["audio", "video", "document"].includes(String(type))) {
+    throw Object.assign(new Error("Invalid Telegram media kind for source mapping."), {
+      code: "INVALID_TELEGRAM_MEDIA_TYPE",
+    });
+  }
+
+  const sourcePeerId = String(page?.sourcePeerId || "").trim();
+  const messages = Array.isArray(page?.messages) ? page.messages : [];
+  if (!messages.length) return { saved: 0, metadataSaved: true };
+  if (!/^-100\\d+$/.test(sourcePeerId)) {
+    throw Object.assign(new Error("Telegram scan did not produce a canonical source peer ID."), {
+      code: "TELEGRAM_CHANNEL_PEER_ID_UNAVAILABLE",
+    });
+  }
+
+  const rows = messages.map((message) => {
+    const messageId = Number(message?.messageId);
+    const sourceAccessHash = String(message?.sourceAccessHash || "").trim();
+    if (!Number.isSafeInteger(messageId) || messageId <= 0 ||
+        !/^-?\\d+$/.test(sourceAccessHash) || sourceAccessHash === "0" ||
+        String(message?.sourcePeerId || sourcePeerId) !== sourcePeerId) {
+      throw Object.assign(new Error("Telegram scan returned an invalid private source mapping."), {
+        code: "TELEGRAM_SOURCE_MAPPING_INVALID",
+      });
+    }
+    const documentId = String(message?.documentId || "").trim();
+    const fileSize = Number(message?.size);
+    const mimeType = String(message?.mimeType || "").trim().toLowerCase();
+    const fileName = String(message?.fileName || "").trim();
+    return {
+      media_kind: type,
+      source_peer_id: sourcePeerId,
+      message_id: messageId,
+      source_access_hash: sourceAccessHash,
+      document_id: /^[1-9]\\d*$/.test(documentId) ? documentId : null,
+      file_size: Number.isSafeInteger(fileSize) && fileSize > 0 ? fileSize : null,
+      mime_type: mimeType || null,
+      file_name: fileName || null,
+    };
+  });
+
+  const key = mediaIndexKey(env);
+  const base = mediaIndexUrl(env).replace(/\\/+$/, "");
+  const endpoint = base + "/rest/v1/telegram_source_mappings?on_conflict=media_kind,source_peer_id,message_id";
+  const headers = {
+    apikey: key,
+    Authorization: "Bearer " + key,
+    "Content-Type": "application/json",
+    Prefer: "resolution=merge-duplicates,return=minimal",
+  };
+  const write = async (payload) => {
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+    });
+    const body = await response.text().catch(() => "");
+    return { response, body };
+  };
+
+  let result = await write(rows);
+  let metadataSaved = true;
+  if (!result.response.ok &&
+      /PGRST204|PGRST205|could not find the .*column|column .* does not exist|schema cache/i.test(result.body)) {
+    // Phase 3 supports private access-hash mappings without the Phase 4
+    // document metadata. Retry only the additive Phase 4 columns.
+    const phase3Rows = rows.map(({ document_id, file_size, mime_type, file_name, ...row }) => row);
+    result = await write(phase3Rows);
+    metadataSaved = false;
+  }
+
+  if (!result.response.ok) {
+    const error = new Error("Unable to persist private Telegram source mappings (HTTP " + result.response.status + ").");
+    error.statusCode = result.response.status;
+    error.code = "TELEGRAM_SOURCE_MAPPING_WRITE_FAILED";
+    throw error;
+  }
+
+  return { saved: rows.length, metadataSaved };
+}
+
+function sanitizeTelegramScanMessages(messages) {
+  return (Array.isArray(messages) ? messages : []).map(({ sourceAccessHash, ...message }) => message);
+}
+
 async function handleTelegramChannelScan(request, env) {
   const origin = request.headers.get("origin") || "";
   const authHeader = request.headers.get("authorization") || "";
@@ -3916,12 +4002,15 @@ async function handleTelegramChannelScan(request, env) {
       limit,
       offsetId,
     });
+    const mappingWrite = await persistPrivateTelegramSourceMappings(env, type, page);
     const response = jsonResponse({
-      messages: page.messages,
+      messages: sanitizeTelegramScanMessages(page.messages),
       sourcePeerId: page.sourcePeerId,
       nextOffsetId: page.nextOffsetId,
       hasMore: page.hasMore,
       scannedCount: page.scannedCount,
+      sourceMappingsSaved: mappingWrite.saved,
+      sourceMetadataSaved: mappingWrite.metadataSaved,
       liveScanPerformed: true,
     }, 200, origin, env);
     response.headers.set("X-HJ-Telegram-Next-Offset", page.nextOffsetId ? String(page.nextOffsetId) : "");
