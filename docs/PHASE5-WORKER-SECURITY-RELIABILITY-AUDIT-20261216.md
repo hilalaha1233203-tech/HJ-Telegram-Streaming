@@ -8,7 +8,7 @@ Status: **AUTOMATED WORKER CHECKS PASS; LIVE MTProto AND FREE-PLAN RUNTIME NOT V
 - Active Phase 3 Worker dependency: [PR #13](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/pull/13).
 - Active Phase 4 private-mapping R2 cache: [PR #15](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/pull/15), still draft and not merged.
 - Phase 3 dependency CI [#49793799800](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/actions/runs/49793799800) passed on synchronized Phase 3 head `23d81de3de4ccfcf0b860daa9242c32965081b45`.
-- Latest Phase 4/5 CI [#49794781515](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/actions/runs/49794781515) passed on the CORS-hardening implementation commit `3046724b891c37078c642a3de5ae43ebb2c68f8c`.
+- Latest Phase 4/5 CI [#49795100600](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/actions/runs/49795100600) passed on the CORS-hardening implementation commit `3046724b891c37078c642a3de5ae43ebb2c68f8c`.
 - 47 Worker integration tests passed, including private mapping access, entitlement checks before cache use, source/document identity validation, Range/HEAD behavior, cache miss/fill/hit, concurrent fill behavior, the 4.995 GiB single-PUT ceiling, and rejection of the retired Voroa origin even when the stale CORS binding still contains it.
 - Root and Worker production dependency audits passed; Worker development dependency audit passed with zero reported vulnerabilities.
 - Wrangler 4.173.1 dry-run passed; containerless source guard passed. No Docker/Containers runtime was added.
