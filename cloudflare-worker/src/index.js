@@ -3957,7 +3957,7 @@ export async function persistPrivateTelegramSourceMappings(env, type, page) {
   return { saved: rows.length, metadataSaved };
 }
 
-function sanitizeTelegramScanMessages(messages) {
+export function sanitizeTelegramScanMessages(messages) {
   return (Array.isArray(messages) ? messages : []).map(({ sourceAccessHash, ...message }) => message);
 }
 
