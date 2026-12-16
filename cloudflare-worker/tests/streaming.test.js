@@ -5,6 +5,8 @@ import worker, {
   buildChunkDescriptor,
   createMediaTicket,
   serveMtprotoMediaFromR2,
+  persistPrivateTelegramSourceMappings,
+  sanitizeTelegramScanMessages,
 } from "../src/index.js";
 
 const MB = 1024 * 1024;
@@ -167,6 +169,7 @@ const state = {
   fileMap: new Map(),
   nextMessageId: 9001,
   calls: { getFile: 0, file: 0, sendDocument: 0, privateMappingApiKeys: [] },
+  mappingSchemaMode: "phase4",
 };
 
 function cloneBaseMedia() {
@@ -216,6 +219,7 @@ function resetState() {
   state.fileMap = new Map();
   state.nextMessageId = 9001;
   state.calls = { getFile: 0, file: 0, sendDocument: 0, privateMappingApiKeys: [] };
+  state.mappingSchemaMode = "phase4";
 
   for (const item of state.media.values()) {
     state.fileMap.set(item.index.file_id, {
@@ -290,10 +294,20 @@ async function fakeFetch(input, options = {}) {
     }
 
     if (path === "/rest/v1/telegram_source_mappings") {
-      const mediaKind = String(url.searchParams.get("media_kind") || "").replace(/^eq\./, "");
-      const sourcePeerId = String(url.searchParams.get("source_peer_id") || "").replace(/^eq\./, "");
-      const messageId = Number(String(url.searchParams.get("message_id") || "").replace(/^eq\./, ""));
       state.calls.privateMappingApiKeys.push(options.headers?.apikey || options.headers?.get?.("apikey") || "");
+      if (String(options.method || "GET").toUpperCase() === "POST") {
+        const rows = JSON.parse(String(options.body || "[]"));
+        if (state.mappingSchemaMode === "phase3-only" && rows.some((row) => Object.prototype.hasOwnProperty.call(row, "document_id"))) {
+          return json({ code: "PGRST204", message: "Could not find the 'document_id' column in the schema cache" }, 400);
+        }
+        for (const row of rows) {
+          state.sourceMappings.set(row.media_kind + ":" + row.source_peer_id + ":" + row.message_id, row);
+        }
+        return new Response(null, { status: 204 });
+      }
+      const mediaKind = String(url.searchParams.get("media_kind") || "").replace(/^eq\\./, "");
+      const sourcePeerId = String(url.searchParams.get("source_peer_id") || "").replace(/^eq\\./, "");
+      const messageId = Number(String(url.searchParams.get("message_id") || "").replace(/^eq\\./, ""));
       const row = state.sourceMappings.get(mediaKind + ":" + sourcePeerId + ":" + messageId);
       return json(row ? [row] : []);
     }
@@ -461,6 +475,51 @@ beforeEach(async () => {
   resetState();
   await clearBucket();
   vi.stubGlobal("fetch", vi.fn(fakeFetch));
+});
+
+describe("Private Telegram scan mapping persistence", () => {
+  const page = {
+    sourcePeerId: "-100123456",
+    messages: [{
+      messageId: 501,
+      sourcePeerId: "-100123456",
+      sourceAccessHash: "987654321",
+      documentId: "7654321",
+      size: 2048,
+      mimeType: "audio/mpeg",
+      fileName: "episode-501.mp3",
+    }],
+  };
+
+  it("stores access hashes and Phase 4 document metadata with the service-role key", async () => {
+    const result = await persistPrivateTelegramSourceMappings(env, "audio", page);
+    expect(result).toEqual({ saved: 1, metadataSaved: true });
+    expect(state.sourceMappings.get("audio:-100123456:501")).toMatchObject({
+      source_access_hash: "987654321",
+      document_id: "7654321",
+      file_size: 2048,
+      mime_type: "audio/mpeg",
+      file_name: "episode-501.mp3",
+    });
+    expect(state.calls.privateMappingApiKeys).toContain(env.SUPABASE_SERVICE_ROLE_KEY);
+  });
+
+  it("falls back to Phase 3 mapping columns when Phase 4 metadata columns are absent", async () => {
+    state.mappingSchemaMode = "phase3-only";
+    const result = await persistPrivateTelegramSourceMappings(env, "audio", page);
+    expect(result).toEqual({ saved: 1, metadataSaved: false });
+    expect(state.sourceMappings.get("audio:-100123456:501")).toMatchObject({
+      source_access_hash: "987654321",
+    });
+    expect(state.sourceMappings.get("audio:-100123456:501")).not.toHaveProperty("document_id");
+  });
+
+  it("removes account-scoped access hashes from the browser scan payload", () => {
+    const safe = sanitizeTelegramScanMessages(page.messages);
+    expect(safe).toHaveLength(1);
+    expect(safe[0]).not.toHaveProperty("sourceAccessHash");
+    expect(safe[0]).toMatchObject({ messageId: 501, sourcePeerId: "-100123456" });
+  });
 });
 
 describe("Phase 3 Cloudflare streaming worker", () => {
