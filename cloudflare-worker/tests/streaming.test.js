@@ -305,9 +305,9 @@ async function fakeFetch(input, options = {}) {
         }
         return new Response(null, { status: 204 });
       }
-      const mediaKind = String(url.searchParams.get("media_kind") || "").replace(/^eq\\./, "");
-      const sourcePeerId = String(url.searchParams.get("source_peer_id") || "").replace(/^eq\\./, "");
-      const messageId = Number(String(url.searchParams.get("message_id") || "").replace(/^eq\\./, ""));
+      const mediaKind = String(url.searchParams.get("media_kind") || "").replace(/^eq\./, "");
+      const sourcePeerId = String(url.searchParams.get("source_peer_id") || "").replace(/^eq\./, "");
+      const messageId = Number(String(url.searchParams.get("message_id") || "").replace(/^eq\./, ""));
       const row = state.sourceMappings.get(mediaKind + ":" + sourcePeerId + ":" + messageId);
       return json(row ? [row] : []);
     }
