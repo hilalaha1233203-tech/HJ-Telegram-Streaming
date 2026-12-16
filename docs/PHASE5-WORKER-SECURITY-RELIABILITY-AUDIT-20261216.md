@@ -9,7 +9,7 @@ Status: **AUTOMATED WORKER CHECKS PASS; LIVE MTProto AND FREE-PLAN RUNTIME NOT V
 - Active Phase 4 private-mapping R2 cache: [PR #15](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/pull/15), still draft and not merged.
 - Phase 3 dependency CI [#49793799800](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/actions/runs/49793799800) passed on synchronized Phase 3 head `23d81de3de4ccfcf0b860daa9242c32965081b45`.
 - Latest Phase 4 CI [#49793827217](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/actions/runs/49793827217) passed on synchronized Phase 4 head `524761a98bc69c031372bce2bb24dbbb527f84ae`.
-- 46 Worker integration tests passed, including private mapping access, entitlement checks before cache use, source/document identity validation, Range/HEAD behavior, cache miss/fill/hit, concurrent fill behavior, and the 4.995 GiB single-PUT ceiling.
+- 47 Worker integration tests passed, including private mapping access, entitlement checks before cache use, source/document identity validation, Range/HEAD behavior, cache miss/fill/hit, concurrent fill behavior, the 4.995 GiB single-PUT ceiling, and rejection of the retired Voroa origin even when the stale CORS binding still contains it.
 - Root and Worker production dependency audits passed; Worker development dependency audit passed with zero reported vulnerabilities.
 - Wrangler 4.173.1 dry-run passed; containerless source guard passed. No Docker/Containers runtime was added.
 - Existing Bot API streaming routes remain unchanged.
@@ -23,7 +23,7 @@ Status: **AUTOMATED WORKER CHECKS PASS; LIVE MTProto AND FREE-PLAN RUNTIME NOT V
 - Existing APAC R2 bucket contains one approximately 455 KB public-catalog object under `streaming-cache/`; no MTProto media-cache objects exist yet.
 - Existing two-day lifecycle was not changed.
 - Bucket CORS still lists retired Voroa/Vercel origins and does not list Pages. The deployed Worker `CORS_ALLOWED_ORIGINS` binding and Pages project binding also still include the retired Voroa origin. The Phase 4 source removes Voroa from the Worker default allowlist, but the deployed environment binding overrides that default. No bucket CORS or deployed Worker/Pages binding was changed; cleanup requires owner approval.
-- The Phase 4 branch removes the retired Voroa origin from its default Worker CORS allowlist; the deployed Worker has not been updated.
+- The Phase 4 branch filters the retired Voroa origin from both the default and configured Worker CORS allowlists. A regression test proves the stale environment binding cannot re-enable it. The deployed Worker has not been updated.
 
 ## Free-plan constraints
 
