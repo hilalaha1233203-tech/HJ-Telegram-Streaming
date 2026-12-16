@@ -7,7 +7,8 @@ Status: **AUTOMATED WORKER CHECKS PASS; LIVE MTProto AND FREE-PLAN RUNTIME NOT V
 
 - Active Phase 3 Worker dependency: [PR #13](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/pull/13).
 - Active Phase 4 private-mapping R2 cache: [PR #15](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/pull/15), still draft and not merged.
-- Latest Phase 4 CI [#49792202811](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/actions/runs/49792202811) passed on commit `e07d552bd3b3a6173dc4922d6f5ce51199a4ffd2`.
+- Phase 3 dependency CI [#49793799800](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/actions/runs/49793799800) passed on synchronized Phase 3 head `23d81de3de4ccfcf0b860daa9242c32965081b45`.
+- Latest Phase 4 CI [#49793827217](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/actions/runs/49793827217) passed on synchronized Phase 4 head `524761a98bc69c031372bce2bb24dbbb527f84ae`.
 - 46 Worker integration tests passed, including private mapping access, entitlement checks before cache use, source/document identity validation, Range/HEAD behavior, cache miss/fill/hit, concurrent fill behavior, and the 4.995 GiB single-PUT ceiling.
 - Root and Worker production dependency audits passed; Worker development dependency audit passed with zero reported vulnerabilities.
 - Wrangler 4.173.1 dry-run passed; containerless source guard passed. No Docker/Containers runtime was added.
