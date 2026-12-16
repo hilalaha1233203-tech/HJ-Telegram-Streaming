@@ -4021,7 +4021,8 @@ async function handleTelegramChannelScan(request, env) {
     const status = code === "INVALID_TELEGRAM_CHANNEL_SOURCE" ? 400
       : code === "TELEGRAM_INVITE_LINK_REQUIRES_JOINED_CHANNEL" ? 403
       : code === "MTPROTO_SESSION_NOT_AUTHORIZED" || code === "MTPROTO_CONFIG_MISSING" ? 503
-      : code === "TELEGRAM_CHANNEL_PEER_ID_UNAVAILABLE" || code === "TELEGRAM_CHANNEL_ACCESS_HASH_UNAVAILABLE" ? 422
+      : code === "TELEGRAM_CHANNEL_PEER_ID_UNAVAILABLE" || code === "TELEGRAM_CHANNEL_ACCESS_HASH_UNAVAILABLE" || code === "TELEGRAM_SOURCE_MAPPING_INVALID" ? 422
+      : code === "TELEGRAM_SOURCE_MAPPING_WRITE_FAILED" ? 503
       : 502;
     const safeErrors = {
       MTPROTO_CONFIG_MISSING: "Telegram MTProto API credentials and authorized session are not configured.",
@@ -4029,6 +4030,8 @@ async function handleTelegramChannelScan(request, env) {
       TELEGRAM_INVITE_LINK_REQUIRES_JOINED_CHANNEL: "The Telegram account must already be a member of this private channel. Use its private channel link after joining.",
       TELEGRAM_CHANNEL_PEER_ID_UNAVAILABLE: "Telegram did not return a stable channel ID; this scan cannot be imported safely.",
       TELEGRAM_CHANNEL_ACCESS_HASH_UNAVAILABLE: "Telegram did not return the account-scoped channel access mapping; this scan cannot be imported safely.",
+      TELEGRAM_SOURCE_MAPPING_WRITE_FAILED: "The private Telegram source mapping store is unavailable. Verify the Phase 3 migration and Worker Supabase service configuration.",
+      TELEGRAM_SOURCE_MAPPING_INVALID: "Telegram returned an invalid private source mapping; refresh the channel scan.",
       INVALID_TELEGRAM_CHANNEL_SOURCE: "The Telegram channel link or username is invalid.",
     };
     return jsonResponse({
