@@ -638,6 +638,22 @@ describe("Phase 3 channel-pinned playback guard", () => {
     expect(await readText(document)).toBe("%PDF-303!!");
   });
 
+  it("rejects the retired Voroa origin even while its stale binding remains configured", async () => {
+    const retiredOrigin = "https://hj-groups-website.getvoroa.com";
+    const response = await worker.fetch(
+      new Request("https://worker.test/audio/message/101", {
+        method: "OPTIONS",
+        headers: {
+          Origin: retiredOrigin,
+          "Access-Control-Request-Method": "GET",
+        },
+      }),
+      { ...env, CORS_ALLOWED_ORIGINS: retiredOrigin }
+    );
+    expect(response.status).toBe(204);
+    expect(response.headers.get("Access-Control-Allow-Origin")).toBeNull();
+  });
+
   it("fails safely for missing media and oversized source without chunks", async () => {
     const missing = await request("/audio/message/9999", {
       headers: { Origin: ORIGIN },
