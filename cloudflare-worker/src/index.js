@@ -1512,10 +1512,16 @@ function applyCors(headers, origin, env) {
   const configured = normalizeOriginList(
     envString(env, "CORS_ALLOWED_ORIGINS")
   );
-  const allowed = new Set([
-    ...DEFAULT_ALLOWED_ORIGINS,
-    ...configured,
+  // The old Voroa deployment is retired. Ignore its stale environment binding
+  // until the account-level binding is cleaned up through an approved change.
+  const retiredOrigins = new Set([
+    "https://hj-groups-website.getvoroa.com",
   ]);
+  const allowed = new Set(
+    [...DEFAULT_ALLOWED_ORIGINS, ...configured].filter(
+      (candidate) => !retiredOrigins.has(candidate)
+    )
+  );
 
   if (origin && allowed.has(origin)) {
     headers.set(
