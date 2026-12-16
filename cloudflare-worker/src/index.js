@@ -19,7 +19,6 @@ import {
 
 const DEFAULT_ALLOWED_ORIGINS = [
   "https://hj-groups-web.pages.dev",
-  "https://hj-groups-website.getvoroa.com",
   "http://localhost:5173",
   "http://127.0.0.1:5173",
 ];
@@ -2851,8 +2850,7 @@ async function streamSourcePinnedMedia(request, env, kind, messageId, sourcePeer
   const hasAnyMetadata = Boolean(documentId || fileSize || mimeType || fileName);
   const hasCompleteMetadata = Boolean(
     /^[1-9]\d*$/.test(documentId) &&
-    Number.isSafeInteger(fileSize) && fileSize > 0 &&
-    mimeType && fileName
+    Number.isSafeInteger(fileSize) && fileSize > 0
   );
 
   if (hasAnyMetadata && !hasCompleteMetadata) {
