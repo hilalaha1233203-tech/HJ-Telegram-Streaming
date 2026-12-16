@@ -1371,6 +1371,16 @@ describe("Phase 4 MTProto on-demand R2 cache", () => {
     expect(await response.text()).toBe("");
   });
 
+  it("uses safe inferred filenames when Telegram metadata omits a filename", async () => {
+    const bytes = new TextEncoder().encode("abcdefghij");
+    const fake = resolverFor(bytes);
+    const response = await serve(910, policy(910, { telegram_source_file_name: "" }), fake.resolver);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Content-Disposition")).toContain("audio.m4a");
+    expect(await readText(response)).toBe("abcdefghij");
+    expect(fake.resolver).toHaveBeenCalledTimes(1);
+  });
+
   it("fills R2 on a miss, then serves cache hits and ranges without another MTProto client", async () => {
     const bytes = new TextEncoder().encode("abcdefghij");
     const fake = resolverFor(bytes);
