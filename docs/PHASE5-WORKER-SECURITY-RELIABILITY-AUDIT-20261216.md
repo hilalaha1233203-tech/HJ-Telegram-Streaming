@@ -1,0 +1,45 @@
+# Phase 5 — Worker security and reliability audit
+
+Audit date: 2026-12-16  
+Status: **AUTOMATED WORKER CHECKS PASS; LIVE MTProto AND FREE-PLAN RUNTIME NOT VERIFIED.**
+
+## Verified implementation
+
+- Active Phase 3 Worker dependency: [PR #13](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/pull/13).
+- Active Phase 4 private-mapping R2 cache: [PR #15](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/pull/15), still draft and not merged.
+- Latest Phase 4 CI [#49792202811](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/actions/runs/49792202811) passed on commit `e07d552bd3b3a6173dc4922d6f5ce51199a4ffd2`.
+- 46 Worker integration tests passed, including private mapping access, entitlement checks before cache use, source/document identity validation, Range/HEAD behavior, cache miss/fill/hit, concurrent fill behavior, and the 4.995 GiB single-PUT ceiling.
+- Root and Worker production dependency audits passed; Worker development dependency audit passed with zero reported vulnerabilities.
+- Wrangler 4.173.1 dry-run passed; containerless source guard passed. No Docker/Containers runtime was added.
+- Existing Bot API streaming routes remain unchanged.
+- The implementation accepts valid Telegram documents without a filename attribute by generating a safe fallback filename.
+- Access hashes and Phase 4 cache metadata are read from the RLS-protected Supabase mapping table through the Worker service-role key; no private metadata is emitted in public episode/book catalog rows.
+
+## Cloudflare runtime inspection — read-only
+
+- Deployed Worker secret bindings include `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, `TELEGRAM_SESSION`, `TELEGRAM_BOT_TOKEN`, `SUPABASE_SERVICE_ROLE_KEY`, and `MEDIA_INDEX_SUPABASE_SERVICE_ROLE_KEY`. Values were not read. Existence does not prove the MTProto session is authorized or that the target channel is accessible.
+- Existing `MEDIA_CACHE` binding points to `hj-groups-media`.
+- Existing APAC R2 bucket contains one approximately 455 KB public-catalog object under `streaming-cache/`; no MTProto media-cache objects exist yet.
+- Existing two-day lifecycle was not changed.
+- Bucket CORS still lists retired Voroa/Vercel origins and does not list Pages. Worker-proxy media responses use Worker CORS. Neither bucket CORS nor deployed Worker bindings were changed.
+- The Phase 4 branch removes the retired Voroa origin from its default Worker CORS allowlist; the deployed Worker has not been updated.
+
+## Free-plan constraints
+
+- Workers Free limits include 100,000 requests/day, 10 ms CPU/request, 128 MB memory/isolate and 50 subrequests/request ([Cloudflare limits](https://developers.cloudflare.com/workers/platform/limits/)).
+- R2 Standard Free includes 10 GB-month storage, 1 million Class A operations/month, 10 million Class B operations/month and free internet egress ([R2 pricing](https://developers.cloudflare.com/r2/pricing/)).
+- The Worker uses a single R2 PUT path and rejects media larger than 4.995 GiB; multipart upload is not implemented.
+- No real MTProto transfer, CPU/memory profiling, daily request load test, or monthly R2 operation/storage measurement has been performed. Free-plan feasibility is **NOT VERIFIED**.
+
+## Production database dependency
+
+- Supabase production migration history currently ends at `20261204031511_phase5v_dispatch_state_lockdown`.
+- The Phase 3 `telegram_source_mappings` migration and Phase 4 metadata migration are not applied; the table and source-peer columns are absent in the production schema.
+- The Worker private-mapping route cannot become operational against production until both migrations are reviewed and applied in dependency order. No migration was applied.
+
+## Remaining gates
+
+- **NOT VERIFIED:** MTProto session authorization, channel scanning, source mapping persistence, real Telegram media retrieval, first R2 fill, R2 cache hit and full media playback.
+- **NOT VERIFIED:** Free-tier performance and usage feasibility with real media and audience load.
+- **REQUIRES MY APPROVAL:** Production Supabase migrations, Worker deployment, secret/binding changes, R2 lifecycle or bucket CORS changes.
+- No production Worker deployment, database migration, media copy, bulk mapping, or HJ-GROUPS-OF-FILES runtime dependency was created.
