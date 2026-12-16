@@ -8,12 +8,14 @@ Status: **AUTOMATED WORKER CHECKS PASS; LIVE MTProto AND FREE-PLAN RUNTIME NOT V
 - Active Phase 3 Worker dependency: [PR #13](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/pull/13).
 - Active Phase 4 private-mapping R2 cache: [PR #15](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/pull/15), still draft and not merged.
 - Phase 3 dependency CI [#49793799800](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/actions/runs/49793799800) passed on synchronized Phase 3 head `23d81de3de4ccfcf0b860daa9242c32965081b45`.
-- Latest Phase 4/5 CI [#49795100600](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/actions/runs/49795100600) passed on the CORS-hardening implementation commit `3046724b891c37078c642a3de5ae43ebb2c68f8c`.
-- 47 Worker integration tests passed, including private mapping access, entitlement checks before cache use, source/document identity validation, Range/HEAD behavior, cache miss/fill/hit, concurrent fill behavior, the 4.995 GiB single-PUT ceiling, and rejection of the retired Voroa origin even when the stale CORS binding still contains it.
+- Latest Phase 4/5 CI [#49804135553](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/actions/runs/49804135553) passed on the private scan-mapping implementation commit `078ed83b938a530f3421122d94b0bb67eb2f2534`.
+- 50 Worker integration tests passed, including private mapping access, entitlement checks before cache use, source/document identity validation, Range/HEAD behavior, cache miss/fill/hit, concurrent fill behavior, the 4.995 GiB single-PUT ceiling, and rejection of the retired Voroa origin even when the stale CORS binding still contains it.
 - Root and Worker production dependency audits passed; Worker development dependency audit passed with zero reported vulnerabilities.
 - Wrangler 4.173.1 dry-run passed; containerless source guard passed. No Docker/Containers runtime was added.
 - Existing Bot API streaming routes remain unchanged.
 - The implementation accepts valid Telegram documents without a filename attribute by generating a safe fallback filename.
+- Admin channel scans now persist each selected page's access hash and document metadata directly to the RLS-protected `telegram_source_mappings` table using the Worker service-role key before returning scan results. The account-scoped access hash is stripped from the browser response and is not written into public episode/book rows or volume JSON.
+- When the Phase 3 mapping table exists but the additive Phase 4 metadata columns are not yet applied, the scan writer retries with Phase 3 columns only. R2 cache fill then remains unavailable until a rescan after Phase 4 migration; source-pinned direct streaming remains the Phase 3 fallback.
 - Access hashes and Phase 4 cache metadata are read from the RLS-protected Supabase mapping table through the Worker service-role key; no private metadata is emitted in public episode/book catalog rows.
 
 ## Cloudflare runtime inspection — read-only
