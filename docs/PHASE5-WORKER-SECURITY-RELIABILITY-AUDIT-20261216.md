@@ -1,6 +1,6 @@
 # Phase 5 — Worker security and reliability audit
 
-Audit date: 2026-12-16  
+Audit date: 2026-12-17  
 Status: **AUTOMATED WORKER CHECKS PASS; LIVE MTProto AND FREE-PLAN RUNTIME NOT VERIFIED.**
 
 ## Verified implementation
@@ -8,7 +8,7 @@ Status: **AUTOMATED WORKER CHECKS PASS; LIVE MTProto AND FREE-PLAN RUNTIME NOT V
 - Active Phase 3 Worker dependency: [PR #13](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/pull/13).
 - Active Phase 4 private-mapping R2 cache: [PR #15](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/pull/15), still draft and not merged.
 - Phase 3 dependency CI [#49793799800](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/actions/runs/49793799800) passed on synchronized Phase 3 head `23d81de3de4ccfcf0b860daa9242c32965081b45`.
-- Latest PR-head Phase 4/5 CI [#49805213315](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/actions/runs/49805213315) passed on PR #15 head `47e5fecf411324dcd2a1d3db1cf5e8e15d74d335`. The earlier private scan-mapping implementation CI [#49804135553](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/actions/runs/49804135553) also passed on commit `078ed83b938a530f3421122d94b0bb67eb2f2534`.
+- Latest current-head Worker verification [#50015011294](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/actions/runs/50015011294) passed on PR #15 head `417ba9759f386c761f88924c4d5579e05cfd224b`. The prior PR-head Phase 4/5 CI [#49805213315](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/actions/runs/49805213315) passed on code commit `47e5fecf411324dcd2a1d3db1cf5e8e15d74d335`.
 - 50 Worker integration tests passed, including private mapping access, entitlement checks before cache use, source/document identity validation, Range/HEAD behavior, cache miss/fill/hit, concurrent fill behavior, the 4.995 GiB single-PUT ceiling, and rejection of the retired Voroa origin even when the stale CORS binding still contains it.
 - Root and Worker production dependency audits passed; Worker development dependency audit passed with zero reported vulnerabilities.
 - Wrangler 4.173.1 dry-run passed; containerless source guard passed. No Docker/Containers runtime was added.
@@ -34,15 +34,23 @@ Status: **AUTOMATED WORKER CHECKS PASS; LIVE MTProto AND FREE-PLAN RUNTIME NOT V
 - The Worker uses a single R2 PUT path and rejects media larger than 4.995 GiB; multipart upload is not implemented.
 - No real MTProto transfer, CPU/memory profiling, daily request load test, or monthly R2 operation/storage measurement has been performed. Free-plan feasibility is **NOT VERIFIED**.
 
-## Production database dependency
+## Production database dependency — Phase 3 applied
 
-- Supabase production migration history currently ends at `20261204031511_phase5v_dispatch_state_lockdown`.
-- The Phase 3 `telegram_source_mappings` migration and Phase 4 metadata migration are not applied; the table and source-peer columns are absent in the production schema.
-- The Worker private-mapping route cannot become operational against production until both migrations are reviewed and applied in dependency order. No migration was applied.
+On 2026-12-17, the owner approved and applied the Web Phase 3 migration to Supabase project `yajkfglagnyvenddyvok`.
+
+Verified after application:
+- `public.telegram_source_mappings` exists with RLS enabled and one admin policy.
+- Source identity columns exist on `episodes`, `video_episodes`, and `books`.
+- All eight expected Phase 3 indexes exist.
+- The existing 951 episodes remain intact; mapping rows remain 0.
+- Phase 4 metadata migration `20261211120000_phase4_mtproto_r2_metadata` remains unapplied and requires separate owner approval.
+
+Worker PR #15 includes a compatibility fallback to Phase 3-only mapping writes. R2 cache fill remains gated until Phase 4 metadata columns are applied and the channel is rescanned. No production Worker deployment has been performed.
 
 ## Remaining gates
 
 - **NOT VERIFIED:** MTProto session authorization, channel scanning, source mapping persistence, real Telegram media retrieval, first R2 fill, R2 cache hit and full media playback.
 - **NOT VERIFIED:** Free-tier performance and usage feasibility with real media and audience load.
-- **REQUIRES MY APPROVAL:** Production Supabase migrations, Worker deployment, secret/binding changes, R2 lifecycle or bucket CORS changes.
+- **COMPLETED:** Phase 3 Supabase migration applied and verified after owner approval.
+- **REQUIRES MY APPROVAL:** Phase 4 Supabase metadata migration, Worker deployment, secret/binding changes, R2 lifecycle or bucket CORS changes.
 - No production Worker deployment, database migration, media copy, bulk mapping, or HJ-GROUPS-OF-FILES runtime dependency was created.
