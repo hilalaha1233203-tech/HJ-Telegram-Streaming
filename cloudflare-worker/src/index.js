@@ -83,6 +83,10 @@ function mediaIndexKey(env) {
   return value;
 }
 
+function serviceRoleAuthorization(key) {
+  return String(key || "").startsWith("sb_secret_") ? "" : "Bearer " + String(key || "");
+}
+
 function episodeChunksUrl(env) {
   return (
     envString(env, "EPISODE_CHUNKS_SUPABASE_URL") ||
@@ -154,7 +158,8 @@ async function mediaIndexJson(env, pathname) {
 
 
 async function getStreamingMediaSources(env, kind, messageId, contentId) {
-  const serviceKey = envString(env, "SUPABASE_SERVICE_ROLE_KEY");
+  let serviceKey = "";
+  try { serviceKey = mediaIndexKey(env); } catch {}
   if (!serviceKey || !envString(env, "SUPABASE_URL")) {
     return { present: false, indexed: null, chunkInfo: null, error: null };
   }
@@ -173,7 +178,7 @@ async function getStreamingMediaSources(env, kind, messageId, contentId) {
       env,
       "/rest/v1/streaming_media_sources?" + params.toString(),
       serviceKey,
-      "Bearer " + serviceKey
+      serviceRoleAuthorization(serviceKey)
     );
   } catch (error) {
     const status = Number(error?.statusCode || 0);
@@ -3493,28 +3498,31 @@ async function queryStreamingUploadPart(env, sourceGroup, mediaKind, partIndex) 
     part_index: "eq." + String(partIndex),
     limit: "1",
   });
+  const key = mediaIndexKey(env);
   const rows = await supabaseJson(
     env,
     "/rest/v1/streaming_media_sources?" + params.toString(),
-    envString(env, "SUPABASE_SERVICE_ROLE_KEY"),
-    "Bearer " + envString(env, "SUPABASE_SERVICE_ROLE_KEY")
+    key,
+    serviceRoleAuthorization(key)
   );
   return Array.isArray(rows) ? rows[0] || null : null;
 }
 
 async function insertStreamingUploadMapping(env, row) {
-  const key = envString(env, "SUPABASE_SERVICE_ROLE_KEY");
-  required(env, ["SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY"]);
+  required(env, ["SUPABASE_URL"]);
+  const key = mediaIndexKey(env);
+  const headers = {
+    apikey: key,
+    "Content-Type": "application/json",
+    Accept: "application/json",
+    Prefer: "return=representation",
+  };
+  const authorization = serviceRoleAuthorization(key);
+  if (authorization) headers.Authorization = authorization;
   const base = envString(env, "SUPABASE_URL").replace(/\/+$/, "");
   const response = await fetch(base + "/rest/v1/streaming_media_sources", {
     method: "POST",
-    headers: {
-      apikey: key,
-      Authorization: "Bearer " + key,
-      "Content-Type": "application/json",
-      Accept: "application/json",
-      Prefer: "return=representation",
-    },
+    headers,
     body: JSON.stringify([row]),
   });
   let payload = null;
@@ -4056,12 +4064,12 @@ async function handleTelegramStatus(
     "TELEGRAM_BOT_TOKEN",
     "SUPABASE_URL",
     "SUPABASE_PUBLISHABLE_KEY",
-    "SUPABASE_SERVICE_ROLE_KEY",
   ];
 
   const missing = requiredKeys.filter(
     (key) => !envString(env, key)
   );
+  try { mediaIndexKey(env); } catch { missing.push("SUPABASE_SECRET_KEY_OR_SERVICE_ROLE_KEY"); }
 
   if (!env?.MEDIA_CACHE) missing.push("MEDIA_CACHE");
 
@@ -4105,7 +4113,8 @@ async function handleTelegramStatus(
       r2CacheConfigured: Boolean(env?.MEDIA_CACHE),
       durableObjectsUsed: false,
       mediaIndexConfigured: Boolean(
-        envString(env, "SUPABASE_URL") && envString(env, "SUPABASE_SERVICE_ROLE_KEY")
+        envString(env, "SUPABASE_URL") &&
+        (envString(env, "SUPABASE_SECRET_KEY") || envString(env, "SUPABASE_SERVICE_ROLE_KEY"))
       ),
       mediaIndexSource: "HJ_WEB_SUPABASE_ONLY",
       missing: finalMissing,
