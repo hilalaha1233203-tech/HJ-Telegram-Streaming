@@ -1,3 +1,4 @@
+import { disconnectMtprotoClient, resolveTelegramSourceMessage, scanTelegramChannel } from "./mtproto-channel.js";
 import {
   MEDIA_CACHE_PREFIX,
   MEDIA_TICKET_TTL_MS,
@@ -18,12 +19,13 @@ import {
 
 const DEFAULT_ALLOWED_ORIGINS = [
   "https://hj-groups-web.pages.dev",
-  "https://hj-groups-website.getvoroa.com",
   "http://localhost:5173",
   "http://127.0.0.1:5173",
 ];
 
 const CONTENT_TYPES = new Set(["audio", "video", "document"]);
+const MAX_R2_SINGLE_PUT_BYTES = (5 * 1024 * 1024 * 1024) - (5 * 1024 * 1024);
+const mtprotoCacheFillPromises = new Map();
 const LISTENER_PATHS = new Set([
   "/listener/start",
   "/listener/heartbeat",
@@ -74,9 +76,15 @@ function mediaIndexUrl(env) {
 }
 
 function mediaIndexKey(env) {
-  const value = envString(env, "SUPABASE_SERVICE_ROLE_KEY");
-  if (!value) throw new Error("Missing SUPABASE_SERVICE_ROLE_KEY.");
+  const value =
+    envString(env, "SUPABASE_SECRET_KEY") ||
+    envString(env, "SUPABASE_SERVICE_ROLE_KEY");
+  if (!value) throw new Error("Missing SUPABASE_SECRET_KEY or SUPABASE_SERVICE_ROLE_KEY.");
   return value;
+}
+
+function serviceRoleAuthorization(key) {
+  return String(key || "").startsWith("sb_secret_") ? "" : "Bearer " + String(key || "");
 }
 
 function episodeChunksUrl(env) {
@@ -89,6 +97,7 @@ function episodeChunksUrl(env) {
 function episodeChunksKey(env) {
   return (
     envString(env, "EPISODE_CHUNKS_SUPABASE_SERVICE_ROLE_KEY") ||
+    envString(env, "SUPABASE_SECRET_KEY") ||
     envString(env, "SUPABASE_SERVICE_ROLE_KEY")
   );
 }
@@ -149,7 +158,8 @@ async function mediaIndexJson(env, pathname) {
 
 
 async function getStreamingMediaSources(env, kind, messageId, contentId) {
-  const serviceKey = envString(env, "SUPABASE_SERVICE_ROLE_KEY");
+  let serviceKey = "";
+  try { serviceKey = mediaIndexKey(env); } catch {}
   if (!serviceKey || !envString(env, "SUPABASE_URL")) {
     return { present: false, indexed: null, chunkInfo: null, error: null };
   }
@@ -168,7 +178,7 @@ async function getStreamingMediaSources(env, kind, messageId, contentId) {
       env,
       "/rest/v1/streaming_media_sources?" + params.toString(),
       serviceKey,
-      "Bearer " + serviceKey
+      serviceRoleAuthorization(serviceKey)
     );
   } catch (error) {
     const status = Number(error?.statusCode || 0);
@@ -441,35 +451,51 @@ function isProtectedPolicy(row) {
   );
 }
 
-async function lookupMediaPolicy(env, kind, messageId) {
-  const table =
-    kind === "audio"
-      ? "episodes"
-      : kind === "video"
-        ? "video_episodes"
-        : "books";
-
-  const select =
-    kind === "video"
-      ? "id,video_story_id,access_type,available,number"
-      : kind === "audio"
-        ? "id,story_id,access_type,available,episode_number,number"
-        : "id,access_type";
-
-  const params = new URLSearchParams({
-    select,
-    telegram_message_id: "eq." + String(messageId),
+async function attachPrivateTelegramSourceMapping(env, kind, messageId, sourcePeerId, row) {
+  if (!row || !sourcePeerId) return { row, error: null };
+  const baseParams = new URLSearchParams({
+    select: "source_access_hash",
+    media_kind: "eq." + String(kind),
+    source_peer_id: "eq." + String(sourcePeerId),
+    message_id: "eq." + String(messageId),
     limit: "1",
   });
+  const fullParams = new URLSearchParams({
+    ...Object.fromEntries(baseParams.entries()),
+    select: "source_access_hash,document_id,file_size,mime_type,file_name",
+  });
+  const isSchemaMismatch = (error) => {
+    const message = String(error?.message || "").toLowerCase();
+    return message.includes("pgrst204") || message.includes("pgrst205") ||
+      message.includes("column") || message.includes("schema cache");
+  };
 
   try {
-    const rows = await supabaseJson(
-      env,
-      "/rest/v1/" + table + "?" + params.toString(),
-      publicKey(env)
-    );
+    let mappings;
+    try {
+      mappings = await supabaseJson(
+        env,
+        "/rest/v1/telegram_source_mappings?" + fullParams.toString(),
+        mediaIndexKey(env)
+      );
+    } catch (error) {
+      if (!isSchemaMismatch(error)) throw error;
+      mappings = await supabaseJson(
+        env,
+        "/rest/v1/telegram_source_mappings?" + baseParams.toString(),
+        mediaIndexKey(env)
+      );
+    }
+    const mapping = Array.isArray(mappings) ? mappings[0] || null : null;
     return {
-      row: Array.isArray(rows) ? rows[0] || null : null,
+      row: {
+        ...row,
+        telegram_source_access_hash: String(mapping?.source_access_hash || ""),
+        telegram_source_document_id: String(mapping?.document_id || ""),
+        telegram_source_file_size: Number(mapping?.file_size || 0),
+        telegram_source_mime_type: String(mapping?.mime_type || ""),
+        telegram_source_file_name: String(mapping?.file_name || ""),
+      },
       error: null,
     };
   } catch (error) {
@@ -477,6 +503,83 @@ async function lookupMediaPolicy(env, kind, messageId) {
   }
 }
 
+async function lookupMediaPolicy(env, kind, messageId, sourcePeerId = "") {
+  if (kind === "document" && sourcePeerId) {
+    try {
+      const volumeParams = new URLSearchParams({
+        select: "id,access_type,available,volumes,telegram_message_id,telegram_source_peer_id",
+        volumes: "cs." + JSON.stringify([{
+          telegramMessageId: Number(messageId),
+          telegramSourcePeerId: String(sourcePeerId),
+        }]),
+        limit: "1",
+      });
+      const volumeRows = await supabaseJson(
+        env,
+        "/rest/v1/books?" + volumeParams.toString(),
+        publicKey(env)
+      );
+      if (Array.isArray(volumeRows) && volumeRows[0]) {
+        const bookRow = volumeRows[0];
+        const matchedVolume = (Array.isArray(bookRow.volumes) ? bookRow.volumes : []).find((volume) =>
+          Number(volume?.telegramMessageId) === Number(messageId) &&
+          String(volume?.telegramSourcePeerId || "") === String(sourcePeerId)
+        );
+        if (matchedVolume) {
+          return attachPrivateTelegramSourceMapping(env, kind, messageId, sourcePeerId, bookRow);
+        }
+      }
+
+      const topLevelParams = new URLSearchParams({
+        select: "id,access_type,available,telegram_message_id,telegram_source_peer_id",
+        telegram_message_id: "eq." + String(messageId),
+        telegram_source_peer_id: "eq." + String(sourcePeerId),
+        limit: "1",
+      });
+      const topLevelRows = await supabaseJson(
+        env,
+        "/rest/v1/books?" + topLevelParams.toString(),
+        publicKey(env)
+      );
+      return attachPrivateTelegramSourceMapping(
+        env,
+        kind,
+        messageId,
+        sourcePeerId,
+        Array.isArray(topLevelRows) ? topLevelRows[0] || null : null
+      );
+    } catch (error) {
+      return { row: null, error };
+    }
+  }
+
+  const table = kind === "audio" ? "episodes" : kind === "video" ? "video_episodes" : "books";
+  const baseSelect = kind === "video"
+    ? "id,video_story_id,access_type,available,number,telegram_source_peer_id"
+    : kind === "audio"
+      ? "id,story_id,access_type,available,episode_number,number,telegram_source_peer_id"
+      : "id,access_type";
+
+  const params = new URLSearchParams({
+    select: baseSelect,
+    telegram_message_id: "eq." + String(messageId),
+    limit: "1",
+  });
+  if (sourcePeerId) params.set("telegram_source_peer_id", "eq." + String(sourcePeerId));
+
+  try {
+    const rows = await supabaseJson(env, "/rest/v1/" + table + "?" + params.toString(), publicKey(env));
+    return attachPrivateTelegramSourceMapping(
+      env,
+      kind,
+      messageId,
+      sourcePeerId,
+      Array.isArray(rows) ? rows[0] || null : null
+    );
+  } catch (error) {
+    return { row: null, error };
+  }
+}
 async function getEpisodePreviewLimit(env, kind) {
   const key =
     kind === "video"
@@ -707,7 +810,7 @@ async function sha256Hex(value) {
   ).join("");
 }
 
-async function createMediaTicket(env, kind, messageId, userId, userAgent) {
+async function createMediaTicket(env, kind, messageId, userId, userAgent, sourcePeerId = '') {
   const secret = envString(env, "MEDIA_TICKET_SECRET");
   if (!secret) throw new Error("MEDIA_TICKET_SECRET is not configured.");
 
@@ -715,6 +818,7 @@ async function createMediaTicket(env, kind, messageId, userId, userAgent) {
     JSON.stringify({
       kind,
       messageId: Number(messageId),
+      sourcePeerId: String(sourcePeerId || ''),
       userId: String(userId),
       ua: await sha256Base64Url(String(userAgent || "")),
       exp: Date.now() + MEDIA_TICKET_TTL_MS,
@@ -731,7 +835,8 @@ async function verifyMediaTicket(
   token,
   kind,
   messageId,
-  userAgent
+  userAgent,
+  sourcePeerId = ''
 ) {
   const secret = envString(env, "MEDIA_TICKET_SECRET");
   if (!secret || !token) return null;
@@ -751,6 +856,7 @@ async function verifyMediaTicket(
     if (
       value.kind !== kind ||
       Number(value.messageId) !== Number(messageId) ||
+      String(value.sourcePeerId || '') !== String(sourcePeerId || '') ||
       !value.userId ||
       Number(value.exp) <= Date.now()
     ) {
@@ -768,7 +874,7 @@ async function verifyMediaTicket(
   }
 }
 
-async function inspectMediaAccess(env, request, kind, messageId) {
+async function inspectMediaAccess(env, request, kind, messageId, sourcePeerId = '') {
   const ticket = String(
     new URL(request.url).searchParams.get("ticket") || ""
   ).trim();
@@ -778,7 +884,8 @@ async function inspectMediaAccess(env, request, kind, messageId) {
     ticket,
     kind,
     messageId,
-    request.headers.get("user-agent") || ""
+    request.headers.get("user-agent") || "",
+    sourcePeerId
   );
 
   if (ticketUser) {
@@ -797,6 +904,13 @@ async function inspectMediaAccess(env, request, kind, messageId) {
       }
     }
 
+    if (sourcePeerId) {
+      const policyResult = await lookupMediaPolicy(env, kind, messageId, sourcePeerId);
+      if (policyResult.error || !policyResult.row || policyResult.row.available === false) {
+        return { ok: false, status: policyResult.error ? 503 : 404, error: "Source-pinned media policy could not be verified." };
+      }
+      return { ok: true, viaTicket: true, userId: ticketUser.userId, row: policyResult.row };
+    }
     return {
       ok: true,
       viaTicket: true,
@@ -807,7 +921,8 @@ async function inspectMediaAccess(env, request, kind, messageId) {
   const policyResult = await lookupMediaPolicy(
     env,
     kind,
-    messageId
+    messageId,
+    sourcePeerId
   );
   if (policyResult.error) {
     return {
@@ -986,6 +1101,66 @@ async function buildMediaDescriptor(kind, messageId, indexed, policyRow) {
       )
     ),
     fileId: String(indexed?.file_id || "").trim(),
+  };
+}
+
+async function buildMtprotoCacheDescriptor(kind, messageId, sourcePeerId, policyRow) {
+  const documentId = String(policyRow?.telegram_source_document_id || "").trim();
+  const size = Number(policyRow?.telegram_source_file_size);
+  const filename = String(policyRow?.telegram_source_file_name || "").trim();
+  const mimeType = inferMimeType({
+    mimeType: policyRow?.telegram_source_mime_type,
+    attributes: [{ className: "DocumentAttributeFilename", fileName: filename }],
+  }, kind);
+
+  if (!/^[1-9]\d*$/.test(documentId) || !Number.isSafeInteger(size) || size <= 0) {
+    return { error: "TELEGRAM_SOURCE_METADATA_INCOMPLETE" };
+  }
+  if (size > MAX_R2_SINGLE_PUT_BYTES) {
+    return { error: "MTPROTO_R2_SINGLE_PUT_LIMIT" };
+  }
+  if (
+    (kind === "audio" && !mimeType.startsWith("audio/")) ||
+    (kind === "video" && !mimeType.startsWith("video/")) ||
+    (kind === "document" && (mimeType.startsWith("audio/") || mimeType.startsWith("video/")))
+  ) {
+    return { error: "TELEGRAM_SOURCE_MEDIA_TYPE_MISMATCH" };
+  }
+
+  const sourceIdentity = "mtproto:" + String(sourcePeerId) + ":" + String(messageId) + ":" + documentId;
+  const contentId = Number(policyRow?.id) || 0;
+  const version = await sha256Hex([
+    "mtproto-r2-v1",
+    kind,
+    messageId,
+    sourceIdentity,
+    size,
+    mimeType,
+    filename,
+  ].join("|"));
+  const key = [
+    MEDIA_CACHE_PREFIX + "mtproto-media",
+    safeKeyPart(kind),
+    safeKeyPart(sourcePeerId),
+    String(messageId),
+    safeKeyPart(documentId),
+    String(size),
+    version,
+    "media",
+  ].join("/");
+
+  return {
+    key,
+    kind,
+    messageId: Number(messageId),
+    contentId,
+    sourceIdentity,
+    fileUniqueId: "",
+    size,
+    mimeType,
+    filename: filename || inferFilename({ attributes: [] }, kind),
+    documentId,
+    version,
   };
 }
 
@@ -1345,10 +1520,16 @@ function applyCors(headers, origin, env) {
   const configured = normalizeOriginList(
     envString(env, "CORS_ALLOWED_ORIGINS")
   );
-  const allowed = new Set([
-    ...DEFAULT_ALLOWED_ORIGINS,
-    ...configured,
+  // The old Voroa deployment is retired. Ignore its stale environment binding
+  // until the account-level binding is cleaned up through an approved change.
+  const retiredOrigins = new Set([
+    "https://hj-groups-website.getvoroa.com",
   ]);
+  const allowed = new Set(
+    [...DEFAULT_ALLOWED_ORIGINS, ...configured].filter(
+      (candidate) => !retiredOrigins.has(candidate)
+    )
+  );
 
   if (origin && allowed.has(origin)) {
     headers.set(
@@ -2379,6 +2560,481 @@ async function handleChunkedMedia(
   );
 }
 
+async function fillMtprotoMediaCache(env, descriptor, expected, sourcePeerId, sourceAccessHash, resolveSourceMessage = resolveTelegramSourceMessage) {
+  if (!/^-?\d+$/.test(String(sourceAccessHash || "")) || String(sourceAccessHash) === "0") {
+    throw Object.assign(new Error("The original Telegram channel access mapping is missing."), {
+      code: "TELEGRAM_SOURCE_ACCESS_HASH_MISSING",
+    });
+  }
+
+  const resolved = await resolveSourceMessage({
+    env,
+    sourcePeerId,
+    sourceAccessHash,
+    messageId: descriptor.messageId,
+  });
+  const ownedClient = Boolean(resolved?.ownsClient);
+  let released = false;
+  const releaseClient = async () => {
+    if (released || !ownedClient) return;
+    released = true;
+    await disconnectMtprotoClient(resolved?.client);
+  };
+
+  try {
+    if (!resolved?.message) {
+      throw Object.assign(new Error("The original Telegram channel message was not found."), {
+        code: "TELEGRAM_SOURCE_MESSAGE_NOT_FOUND",
+      });
+    }
+    if (Number(resolved.message.id) !== Number(descriptor.messageId)) {
+      throw Object.assign(new Error("Telegram resolved a different source message than the imported identity."), {
+        code: "TELEGRAM_SOURCE_MESSAGE_ID_MISMATCH",
+      });
+    }
+    const document = resolved.message.media?.document || resolved.message.document || null;
+    if (!document) {
+      throw Object.assign(new Error("The original Telegram message has no document media."), {
+        code: "TELEGRAM_SOURCE_MEDIA_NOT_FOUND",
+      });
+    }
+
+    const actualDocumentId = String(document.id ?? "").trim();
+    const actualSize = Number(resolved.message.file?.size || document.size || 0);
+    const actualMimeType = inferMimeType(document, descriptor.kind);
+    if (
+      actualDocumentId !== descriptor.documentId ||
+      actualSize !== descriptor.size ||
+      actualMimeType !== descriptor.mimeType
+    ) {
+      throw Object.assign(new Error("The scanned Telegram media metadata no longer matches the original channel message. Re-scan and re-import this episode."), {
+        code: "TELEGRAM_SOURCE_METADATA_STALE",
+      });
+    }
+
+    let iterator;
+    try {
+      const download = await resolved.client.iterDownload(resolved.message, { offset: 0 });
+      iterator = download[Symbol.asyncIterator]();
+    } catch {
+      throw Object.assign(new Error("Telegram MTProto media download could not be started."), {
+        code: "TELEGRAM_SOURCE_DOWNLOAD_START_FAILED",
+      });
+    }
+
+    let received = 0;
+    const body = new ReadableStream({
+      async pull(controller) {
+        try {
+          const next = await iterator.next();
+          if (next.done) {
+            if (received !== descriptor.size) {
+              throw Object.assign(new Error("Telegram media ended before the scanned file size was received."), {
+                code: "TELEGRAM_SOURCE_SIZE_MISMATCH",
+              });
+            }
+            await releaseClient();
+            controller.close();
+            return;
+          }
+
+          const chunk = next.value instanceof Uint8Array
+            ? next.value
+            : new Uint8Array(next.value);
+          if (received + chunk.byteLength > descriptor.size) {
+            throw Object.assign(new Error("Telegram media exceeded the scanned file size."), {
+              code: "TELEGRAM_SOURCE_SIZE_MISMATCH",
+            });
+          }
+          if (chunk.byteLength > 0) {
+            received += chunk.byteLength;
+            controller.enqueue(chunk);
+          }
+
+          if (received === descriptor.size) {
+            const extra = await iterator.next();
+            if (!extra.done) {
+              throw Object.assign(new Error("Telegram media contains bytes beyond the scanned file size."), {
+                code: "TELEGRAM_SOURCE_SIZE_MISMATCH",
+              });
+            }
+            await releaseClient();
+            controller.close();
+          }
+        } catch (error) {
+          try { await iterator.return?.(); } catch {}
+          await releaseClient();
+          controller.error(error);
+        }
+      },
+      async cancel() {
+        try { await iterator.return?.(); } catch {}
+        await releaseClient();
+      },
+    });
+
+    const fixedLength = new FixedLengthStream(descriptor.size);
+    const writePromise = writeCacheAtomically(
+      cacheBucket(env),
+      descriptor,
+      fixedLength.readable,
+      expected
+    );
+    const pipePromise = body.pipeTo(fixedLength.writable);
+    try {
+      await Promise.all([writePromise, pipePromise]);
+    } catch (error) {
+      try { await fixedLength.writable.abort(error); } catch {}
+      await Promise.allSettled([writePromise, pipePromise]);
+      throw error;
+    }
+  } finally {
+    await releaseClient();
+  }
+}
+
+async function ensureMtprotoMediaCache(env, descriptor, expected, sourcePeerId, sourceAccessHash, resolveSourceMessage = resolveTelegramSourceMessage) {
+  const bucket = cacheBucket(env);
+  const existingPromise = mtprotoCacheFillPromises.get(descriptor.key);
+  if (existingPromise) {
+    try {
+      await existingPromise;
+    } catch (error) {
+      const afterWait = await getValidatedCache(bucket, descriptor, expected).catch(() => ({ hit: false }));
+      if (!afterWait.hit) throw error;
+    }
+    return;
+  }
+
+  const fillPromise = (async () => {
+    const existing = await getValidatedCache(bucket, descriptor, expected);
+    if (existing.hit) return;
+    await fillMtprotoMediaCache(env, descriptor, expected, sourcePeerId, sourceAccessHash, resolveSourceMessage);
+  })();
+  mtprotoCacheFillPromises.set(descriptor.key, fillPromise);
+
+  try {
+    await fillPromise;
+  } catch (error) {
+    const afterFailure = await getValidatedCache(bucket, descriptor, expected).catch(() => ({ hit: false }));
+    if (!afterFailure.hit) throw error;
+  } finally {
+    if (mtprotoCacheFillPromises.get(descriptor.key) === fillPromise) {
+      mtprotoCacheFillPromises.delete(descriptor.key);
+    }
+  }
+}
+
+export async function serveMtprotoMediaFromR2(request, env, kind, messageId, sourcePeerId, policyRow, origin, resolveSourceMessage = resolveTelegramSourceMessage) {
+  const descriptor = await buildMtprotoCacheDescriptor(kind, messageId, sourcePeerId, policyRow);
+  if (descriptor.error) {
+    const status = descriptor.error === "MTPROTO_R2_SINGLE_PUT_LIMIT" ? 413
+      : descriptor.error === "TELEGRAM_SOURCE_MEDIA_TYPE_MISMATCH" ? 415
+      : 422;
+    const detail = descriptor.error === "MTPROTO_R2_SINGLE_PUT_LIMIT"
+      ? "This file exceeds the current R2 single-PUT cache limit of 4.995 GiB (5 GiB minus 5 MiB). Multipart caching is not implemented; no media was copied."
+      : descriptor.error === "TELEGRAM_SOURCE_MEDIA_TYPE_MISMATCH"
+        ? "The saved Telegram media type does not match this playback route."
+        : "The imported Telegram media metadata is incomplete. Re-scan and re-import this episode.";
+    return mediaError(status, descriptor.error, origin, env, detail);
+  }
+
+  const range = parseSingleRange(request.headers.get("range"), descriptor.size);
+  if (range.error) {
+    const headers = new Headers({
+      "Content-Range": "bytes */" + descriptor.size,
+      "Accept-Ranges": "bytes",
+      "Cache-Control": "private, no-store",
+    });
+    applyCors(headers, origin, env);
+    return new Response(null, { status: 416, headers });
+  }
+
+  const bucket = cacheBucket(env);
+  const expected = buildExpectedMetadata({
+    kind: descriptor.kind,
+    messageId: descriptor.messageId,
+    contentId: descriptor.contentId,
+    sourceIdentity: descriptor.sourceIdentity,
+    size: descriptor.size,
+    mimeType: descriptor.mimeType,
+    fileUniqueId: descriptor.fileUniqueId,
+    version: descriptor.version,
+  });
+
+  let cached;
+  try {
+    cached = await getValidatedCache(bucket, descriptor, expected);
+  } catch (error) {
+    logFailure("failure", error, { phase: "mtproto-r2-cache-check", kind, messageId });
+    return mediaError(503, "MTPROTO_R2_CACHE_CHECK_FAILED", origin, env);
+  }
+
+  if (cached.hit) {
+    if (request.method === "HEAD") {
+      const headers = mediaHeadersByKind({
+        indexed: { file_name: descriptor.filename, mime_type: descriptor.mimeType },
+        kind,
+        totalSize: descriptor.size,
+        range,
+        etag: deterministicResponseEtag(descriptor, descriptor.size),
+        source: "r2-cache",
+        chunked: false,
+        origin,
+        env,
+      });
+      return new Response(null, { status: range.partial ? 206 : 200, headers });
+    }
+
+    const object = await getCachedBody(bucket, descriptor.key, range);
+    if (object?.body) {
+      return r2ObjectResponse(
+        object, range, descriptor, descriptor.size, origin, env, false, "r2-cache", descriptor.filename
+      );
+    }
+  }
+
+  if (request.method === "HEAD") {
+    const headers = mediaHeadersByKind({
+      indexed: { file_name: descriptor.filename, mime_type: descriptor.mimeType },
+      kind,
+      totalSize: descriptor.size,
+      range,
+      etag: deterministicResponseEtag(descriptor, descriptor.size),
+      source: "mtproto-channel",
+      chunked: false,
+      origin,
+      env,
+    });
+    return new Response(null, { status: range.partial ? 206 : 200, headers });
+  }
+
+  try {
+    await ensureMtprotoMediaCache(
+      env,
+      descriptor,
+      expected,
+      sourcePeerId,
+      String(policyRow?.telegram_source_access_hash || ""),
+      resolveSourceMessage
+    );
+  } catch (error) {
+    const code = String(error?.code || "");
+    const status = code === "MTPROTO_CONFIG_MISSING" || code === "MTPROTO_SESSION_NOT_AUTHORIZED" ? 503
+      : code === "TELEGRAM_SOURCE_MESSAGE_NOT_FOUND" || code === "TELEGRAM_SOURCE_MEDIA_NOT_FOUND" ? 404
+      : code === "TELEGRAM_SOURCE_METADATA_STALE" ? 409
+      : code === "TELEGRAM_SOURCE_ACCESS_HASH_MISSING" ? 422
+      : code === "TELEGRAM_SOURCE_SIZE_MISMATCH" ? 422
+      : code === "MTPROTO_R2_SINGLE_PUT_LIMIT" ? 413
+      : 502;
+    logEvent("failure", {
+      phase: "mtproto-r2-cache-fill",
+      kind,
+      messageId,
+      code: code || "MTPROTO_R2_CACHE_FILL_FAILED",
+      errorName: String(error?.name || "Error").slice(0, 40),
+    });
+    const detail = code === "MTPROTO_CONFIG_MISSING"
+      ? "Telegram MTProto credentials and authorized session are not configured."
+      : code === "MTPROTO_SESSION_NOT_AUTHORIZED"
+        ? "The saved Telegram MTProto session is not authorized."
+        : code === "TELEGRAM_SOURCE_METADATA_STALE"
+          ? "The original Telegram media changed after import. Re-scan and re-import this episode."
+          : code === "TELEGRAM_SOURCE_ACCESS_HASH_MISSING"
+            ? "The original channel access mapping is missing. Re-scan and re-import this episode."
+            : "Telegram source media could not be safely cached. Retry after checking the source and R2 availability.";
+    return mediaError(status, code || "MTPROTO_R2_CACHE_FILL_FAILED", origin, env, detail);
+  }
+
+  const finalCache = await getValidatedCache(bucket, descriptor, expected).catch(() => ({ hit: false }));
+  if (!finalCache.hit) return mediaError(502, "MTPROTO_R2_CACHE_WRITE_UNVERIFIED", origin, env);
+  const object = await getCachedBody(bucket, descriptor.key, range);
+  if (!object?.body) return mediaError(502, "MTPROTO_R2_CACHE_READ_FAILED", origin, env);
+
+  return r2ObjectResponse(
+    object, range, descriptor, descriptor.size, origin, env, false, "r2-cache", descriptor.filename
+  );
+}
+
+async function streamSourcePinnedMedia(request, env, kind, messageId, sourcePeerId, policyRow, origin) {
+  const documentId = String(policyRow?.telegram_source_document_id || "").trim();
+  const fileSize = Number(policyRow?.telegram_source_file_size);
+  const mimeType = String(policyRow?.telegram_source_mime_type || "").trim();
+  const fileName = String(policyRow?.telegram_source_file_name || "").trim();
+  const hasAnyMetadata = Boolean(documentId || fileSize || mimeType || fileName);
+  const hasCompleteMetadata = Boolean(
+    /^[1-9]\d*$/.test(documentId) &&
+    Number.isSafeInteger(fileSize) && fileSize > 0
+  );
+
+  if (hasAnyMetadata && !hasCompleteMetadata) {
+    return mediaError(422, "TELEGRAM_SOURCE_METADATA_INCOMPLETE", origin, env, "Re-scan and re-import this episode to save complete MTProto media metadata.");
+  }
+  if (hasCompleteMetadata) {
+    return serveMtprotoMediaFromR2(request, env, kind, messageId, sourcePeerId, policyRow, origin);
+  }
+
+  return streamSourcePinnedMediaDirect(
+    request,
+    env,
+    kind,
+    messageId,
+    sourcePeerId,
+    String(policyRow?.telegram_source_access_hash || ""),
+    origin
+  );
+}
+
+async function streamSourcePinnedMediaDirect(request, env, kind, messageId, sourcePeerId, sourceAccessHash, origin) {
+  if (!/^-?\d+$/.test(String(sourceAccessHash || "")) || String(sourceAccessHash) === "0") {
+    return mediaError(422, "TELEGRAM_SOURCE_ACCESS_HASH_MISSING", origin, env, "The original channel access mapping is missing. Re-scan and re-import this item before playback.");
+  }
+
+  let resolved;
+  try {
+    resolved = await resolveTelegramSourceMessage({
+      env,
+      sourcePeerId,
+      sourceAccessHash,
+      messageId,
+    });
+  } catch (error) {
+    const code = String(error?.code || "");
+    const status = code === "MTPROTO_CONFIG_MISSING" || code === "MTPROTO_SESSION_NOT_AUTHORIZED" ? 503
+      : code === "TELEGRAM_SOURCE_PEER_MISMATCH" ? 403
+      : 502;
+    const safeCode = code || "MTPROTO_SOURCE_MEDIA_LOOKUP_FAILED";
+    const detail = code === "MTPROTO_CONFIG_MISSING"
+      ? "Telegram MTProto credentials and authorized session are not configured."
+      : code === "MTPROTO_SESSION_NOT_AUTHORIZED"
+        ? "The Telegram MTProto session is not authorized."
+        : "The original Telegram channel message could not be resolved.";
+    return mediaError(status, safeCode, origin, env, detail);
+  }
+
+  const ownedClient = Boolean(resolved?.ownsClient);
+  let clientReleased = false;
+  const releaseClient = async () => {
+    if (clientReleased || !ownedClient) return;
+    clientReleased = true;
+    await disconnectMtprotoClient(resolved?.client);
+  };
+
+  let streamOwnsClient = false;
+  try {
+    if (!resolved?.message) return mediaError(404, "TELEGRAM_SOURCE_MESSAGE_NOT_FOUND", origin, env);
+    const document = resolved.message.media?.document || resolved.message.document || null;
+    if (!document) return mediaError(404, "TELEGRAM_SOURCE_MEDIA_NOT_FOUND", origin, env);
+
+    const attributes = Array.isArray(document.attributes) ? document.attributes : [];
+    const hasAudio = attributes.some((item) => item?.className === "DocumentAttributeAudio");
+    const hasVideo = attributes.some((item) => item?.className === "DocumentAttributeVideo");
+    const mimeType = inferMimeType(document, kind);
+    if (
+      (kind === "audio" && !mimeType.startsWith("audio/") && !hasAudio) ||
+      (kind === "video" && !mimeType.startsWith("video/") && !hasVideo) ||
+      (kind === "document" && (mimeType.startsWith("audio/") || mimeType.startsWith("video/")))
+    ) {
+      return mediaError(415, "TELEGRAM_SOURCE_MEDIA_TYPE_MISMATCH", origin, env);
+    }
+
+    const fileSize = Number(resolved.message.file?.size || document.size || 0);
+    if (!Number.isSafeInteger(fileSize) || fileSize <= 0) {
+      return mediaError(422, "TELEGRAM_SOURCE_SIZE_INVALID", origin, env);
+    }
+    const range = parseSingleRange(request.headers.get("range"), fileSize);
+    if (range.error) {
+      if (range.error === "unsatisfiable" || range.error === "invalid-size") {
+        const headers = new Headers({
+          "Content-Range": "bytes */" + fileSize,
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "private, no-store",
+        });
+        applyCors(headers, origin, env);
+        return new Response(null, { status: 416, headers });
+      }
+      return mediaError(416, "INVALID_MEDIA_RANGE", origin, env);
+    }
+
+    const filename = inferFilename(document, kind);
+    const headers = new Headers({
+      "Content-Type": mimeType,
+      "Content-Length": String(range.length),
+      "Accept-Ranges": "bytes",
+      "Content-Disposition": "inline; filename*=UTF-8''" + encodeDispositionFilename(filename),
+      "Cache-Control": "private, no-store",
+      "X-HJ-Telegram-Source": "mtproto-channel",
+      "Cross-Origin-Resource-Policy": "cross-origin",
+    });
+    if (range.partial) headers.set("Content-Range", "bytes " + range.start + "-" + range.end + "/" + fileSize);
+    applyCors(headers, origin, env);
+
+    const status = range.partial ? 206 : 200;
+    if (request.method === "HEAD") return new Response(null, { status, headers });
+
+    const alignment = 1024 * 1024;
+    const alignedOffset = Math.floor(range.start / alignment) * alignment;
+    let iterator;
+    try {
+      const download = await resolved.client.iterDownload(resolved.message, { offset: alignedOffset });
+      iterator = download[Symbol.asyncIterator]();
+    } catch {
+      return mediaError(502, "TELEGRAM_SOURCE_DOWNLOAD_START_FAILED", origin, env);
+    }
+
+    let skipRemaining = range.start - alignedOffset;
+    let remaining = range.length;
+    const body = new ReadableStream({
+      async pull(controller) {
+        try {
+          while (remaining > 0) {
+            const next = await iterator.next();
+            if (next.done) {
+              await releaseClient();
+              controller.error(new Error("Telegram source ended before the requested media range was complete."));
+              return;
+            }
+            let chunk = next.value instanceof Uint8Array ? next.value : new Uint8Array(next.value);
+            if (skipRemaining > 0) {
+              if (chunk.byteLength <= skipRemaining) {
+                skipRemaining -= chunk.byteLength;
+                continue;
+              }
+              chunk = chunk.subarray(skipRemaining);
+              skipRemaining = 0;
+            }
+            const take = Math.min(chunk.byteLength, remaining);
+            if (take > 0) {
+              controller.enqueue(chunk.subarray(0, take));
+              remaining -= take;
+            }
+            if (remaining === 0) {
+              try { await iterator.return?.(); } catch {}
+              await releaseClient();
+              controller.close();
+            }
+            return;
+          }
+          await releaseClient();
+          controller.close();
+        } catch (error) {
+          await releaseClient();
+          controller.error(error);
+        }
+      },
+      async cancel() {
+        try { await iterator.return?.(); } catch {}
+        await releaseClient();
+      },
+    });
+
+    const response = new Response(body, { status, headers });
+    streamOwnsClient = true;
+    return response;
+  } finally {
+    if (!streamOwnsClient) await releaseClient();
+  }
+}
 async function handleMedia(
   request,
   env,
@@ -2400,11 +3056,19 @@ async function handleMedia(
   const origin =
     request.headers.get("origin") || "";
 
+  const mediaUrl = new URL(request.url);
+  const requestedSourcePeerId = String(mediaUrl.searchParams.get("source_peer_id") || "").trim();
+  const legacySource = String(mediaUrl.searchParams.get("source") || "").trim();
+  if (legacySource || (requestedSourcePeerId && !/^-100\d+$/.test(requestedSourcePeerId))) {
+    return mediaError(400, "INVALID_TELEGRAM_SOURCE_PEER_ID", origin, env);
+  }
+
   const access = await inspectMediaAccess(
     env,
     request,
     kind,
-    parsedMessageId
+    parsedMessageId,
+    requestedSourcePeerId
   );
 
   if (!access.ok) {
@@ -2436,6 +3100,10 @@ async function handleMedia(
       origin,
       env
     );
+  }
+
+  if (requestedSourcePeerId) {
+    return streamSourcePinnedMedia(request, env, kind, parsedMessageId, requestedSourcePeerId, access.row || {}, origin);
   }
 
   try {
@@ -2653,6 +3321,12 @@ async function handleMediaTicket(
     parts[3]
   );
 
+  const sourcePeerId = String(url.searchParams.get("source_peer_id") || "").trim();
+  const legacySource = String(url.searchParams.get("source") || "").trim();
+  if (legacySource || (sourcePeerId && !/^-100\d+$/.test(sourcePeerId))) {
+    return jsonResponse({ error: "INVALID_TELEGRAM_SOURCE_PEER_ID" }, 400, request.headers.get("origin") || "", env);
+  }
+
   if (
     parts.length !== 4 ||
     !CONTENT_TYPES.has(type) ||
@@ -2673,7 +3347,8 @@ async function handleMediaTicket(
         env,
         request,
         type,
-        messageId
+        messageId,
+        sourcePeerId
       );
 
     if (!access.ok) {
@@ -2722,7 +3397,8 @@ async function handleMediaTicket(
         type,
         messageId,
         userId,
-        request.headers.get("user-agent") || ""
+        request.headers.get("user-agent") || "",
+        sourcePeerId
       );
 
     const mediaUrl =
@@ -2734,7 +3410,8 @@ async function handleMediaTicket(
         request.url
       ).toString() +
       "?ticket=" +
-      encodeURIComponent(token);
+      encodeURIComponent(token) +
+      (sourcePeerId ? "&source_peer_id=" + encodeURIComponent(sourcePeerId) : "");
 
     const headers = new Headers({
       "Content-Type":
@@ -2821,28 +3498,31 @@ async function queryStreamingUploadPart(env, sourceGroup, mediaKind, partIndex) 
     part_index: "eq." + String(partIndex),
     limit: "1",
   });
+  const key = mediaIndexKey(env);
   const rows = await supabaseJson(
     env,
     "/rest/v1/streaming_media_sources?" + params.toString(),
-    envString(env, "SUPABASE_SERVICE_ROLE_KEY"),
-    "Bearer " + envString(env, "SUPABASE_SERVICE_ROLE_KEY")
+    key,
+    serviceRoleAuthorization(key)
   );
   return Array.isArray(rows) ? rows[0] || null : null;
 }
 
 async function insertStreamingUploadMapping(env, row) {
-  const key = envString(env, "SUPABASE_SERVICE_ROLE_KEY");
-  required(env, ["SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY"]);
+  required(env, ["SUPABASE_URL"]);
+  const key = mediaIndexKey(env);
+  const headers = {
+    apikey: key,
+    "Content-Type": "application/json",
+    Accept: "application/json",
+    Prefer: "return=representation",
+  };
+  const authorization = serviceRoleAuthorization(key);
+  if (authorization) headers.Authorization = authorization;
   const base = envString(env, "SUPABASE_URL").replace(/\/+$/, "");
   const response = await fetch(base + "/rest/v1/streaming_media_sources", {
     method: "POST",
-    headers: {
-      apikey: key,
-      Authorization: "Bearer " + key,
-      "Content-Type": "application/json",
-      Accept: "application/json",
-      Prefer: "return=representation",
-    },
+    headers,
     body: JSON.stringify([row]),
   });
   let payload = null;
@@ -3206,6 +3886,176 @@ async function handleTelegramMessages(
   }
 }
 
+export async function persistPrivateTelegramSourceMappings(env, type, page) {
+  if (!["audio", "video", "document"].includes(String(type))) {
+    throw Object.assign(new Error("Invalid Telegram media kind for source mapping."), {
+      code: "INVALID_TELEGRAM_MEDIA_TYPE",
+    });
+  }
+
+  const sourcePeerId = String(page?.sourcePeerId || "").trim();
+  const messages = Array.isArray(page?.messages) ? page.messages : [];
+  if (!messages.length) return { saved: 0, metadataSaved: true };
+  if (!/^-100\d+$/.test(sourcePeerId)) {
+    throw Object.assign(new Error("Telegram scan did not produce a canonical source peer ID."), {
+      code: "TELEGRAM_CHANNEL_PEER_ID_UNAVAILABLE",
+    });
+  }
+
+  const rows = messages.map((message) => {
+    const messageId = Number(message?.messageId);
+    const sourceAccessHash = String(message?.sourceAccessHash || "").trim();
+    if (!Number.isSafeInteger(messageId) || messageId <= 0 ||
+        !/^-?\d+$/.test(sourceAccessHash) || sourceAccessHash === "0" ||
+        String(message?.sourcePeerId || sourcePeerId) !== sourcePeerId) {
+      throw Object.assign(new Error("Telegram scan returned an invalid private source mapping."), {
+        code: "TELEGRAM_SOURCE_MAPPING_INVALID",
+      });
+    }
+    const documentId = String(message?.documentId || "").trim();
+    const fileSize = Number(message?.size);
+    const mimeType = String(message?.mimeType || "").trim().toLowerCase();
+    const fileName = String(message?.fileName || "").trim();
+    return {
+      media_kind: type,
+      source_peer_id: sourcePeerId,
+      message_id: messageId,
+      source_access_hash: sourceAccessHash,
+      document_id: /^[1-9]\d*$/.test(documentId) ? documentId : null,
+      file_size: Number.isSafeInteger(fileSize) && fileSize > 0 ? fileSize : null,
+      mime_type: mimeType || null,
+      file_name: fileName || null,
+    };
+  });
+
+  const key = mediaIndexKey(env);
+  const base = mediaIndexUrl(env).replace(/\/+$/, "");
+  const endpoint = base + "/rest/v1/telegram_source_mappings?on_conflict=media_kind,source_peer_id,message_id";
+  const headers = {
+    apikey: key,
+    "Content-Type": "application/json",
+    Prefer: "resolution=merge-duplicates,return=minimal",
+  };
+  // Supabase sb_secret_* keys are opaque API keys, not JWTs. Send them only
+  // via apikey; legacy service_role JWTs still require Authorization: Bearer.
+  if (!key.startsWith("sb_secret_")) {
+    headers.Authorization = "Bearer " + key;
+  }
+  const write = async (payload) => {
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+    });
+    const body = await response.text().catch(() => "");
+    return { response, body };
+  };
+
+  let result = await write(rows);
+  let metadataSaved = true;
+  if (!result.response.ok &&
+      /PGRST204|PGRST205|could not find the .*column|column .* does not exist|schema cache/i.test(result.body)) {
+    // Phase 3 supports private access-hash mappings without the Phase 4
+    // document metadata. Retry only the additive Phase 4 columns.
+    const phase3Rows = rows.map(({ document_id, file_size, mime_type, file_name, ...row }) => row);
+    result = await write(phase3Rows);
+    metadataSaved = false;
+  }
+
+  if (!result.response.ok) {
+    const error = new Error("Unable to persist private Telegram source mappings (HTTP " + result.response.status + ").");
+    error.statusCode = result.response.status;
+    error.code = "TELEGRAM_SOURCE_MAPPING_WRITE_FAILED";
+    throw error;
+  }
+
+  return { saved: rows.length, metadataSaved };
+}
+
+export function sanitizeTelegramScanMessages(messages) {
+  return (Array.isArray(messages) ? messages : []).map(({ sourceAccessHash, ...message }) => message);
+}
+
+async function handleTelegramChannelScan(request, env) {
+  const origin = request.headers.get("origin") || "";
+  const authHeader = request.headers.get("authorization") || "";
+  const user = await getSupabaseUser(env, authHeader);
+
+  if (user?.app_metadata?.role !== "admin") {
+    return jsonResponse(
+      { error: authHeader ? "FORBIDDEN" : "UNAUTHORIZED" },
+      authHeader ? 403 : 401,
+      origin,
+      env
+    );
+  }
+
+  const url = new URL(request.url);
+  const source = String(url.searchParams.get("source") || "").trim();
+  const validUsername = /^@?[a-zA-Z][a-zA-Z0-9_]{3,}$/.test(source);
+  const validTelegramLink = /^https:\/\/(?:www\.)?t\.me\/(?:[a-zA-Z][a-zA-Z0-9_]{3,}|\+?[A-Za-z0-9_-]+|c\/[0-9]+(?:\/[0-9]+)?)$/i.test(source);
+  if (!source || source.length > 255 || (!validUsername && !validTelegramLink)) {
+    return jsonResponse({ error: "INVALID_TELEGRAM_CHANNEL_SOURCE" }, 400, origin, env);
+  }
+
+  const requestedLimit = Number(url.searchParams.get("limit") || 100);
+  const limit = Number.isSafeInteger(requestedLimit) ? Math.min(100, Math.max(1, requestedLimit)) : 100;
+  const offsetId = Number(url.searchParams.get("offset_id") || 0);
+  if (!Number.isSafeInteger(offsetId) || offsetId < 0) {
+    return jsonResponse({ error: "INVALID_TELEGRAM_SCAN_CURSOR" }, 400, origin, env);
+  }
+  const type = String(url.searchParams.get("type") || "audio").toLowerCase();
+  if (!["audio", "video", "document"].includes(type)) {
+    return jsonResponse({ error: "INVALID_TELEGRAM_MEDIA_TYPE" }, 400, origin, env);
+  }
+
+  try {
+    const page = await scanTelegramChannel({
+      env,
+      source,
+      type,
+      limit,
+      offsetId,
+    });
+    const mappingWrite = await persistPrivateTelegramSourceMappings(env, type, page);
+    const response = jsonResponse({
+      messages: sanitizeTelegramScanMessages(page.messages),
+      sourcePeerId: page.sourcePeerId,
+      nextOffsetId: page.nextOffsetId,
+      hasMore: page.hasMore,
+      scannedCount: page.scannedCount,
+      sourceMappingsSaved: mappingWrite.saved,
+      sourceMetadataSaved: mappingWrite.metadataSaved,
+      liveScanPerformed: true,
+    }, 200, origin, env);
+    response.headers.set("X-HJ-Telegram-Next-Offset", page.nextOffsetId ? String(page.nextOffsetId) : "");
+    response.headers.set("X-HJ-Telegram-Has-More", page.hasMore ? "true" : "false");
+    return response;
+  } catch (error) {
+    const code = String(error?.code || "");
+    const status = code === "INVALID_TELEGRAM_CHANNEL_SOURCE" ? 400
+      : code === "TELEGRAM_INVITE_LINK_REQUIRES_JOINED_CHANNEL" ? 403
+      : code === "MTPROTO_SESSION_NOT_AUTHORIZED" || code === "MTPROTO_CONFIG_MISSING" ? 503
+      : code === "TELEGRAM_CHANNEL_PEER_ID_UNAVAILABLE" || code === "TELEGRAM_CHANNEL_ACCESS_HASH_UNAVAILABLE" || code === "TELEGRAM_SOURCE_MAPPING_INVALID" ? 422
+      : code === "TELEGRAM_SOURCE_MAPPING_WRITE_FAILED" ? 503
+      : 502;
+    const safeErrors = {
+      MTPROTO_CONFIG_MISSING: "Telegram MTProto API credentials and authorized session are not configured.",
+      MTPROTO_SESSION_NOT_AUTHORIZED: "The saved Telegram session is not authorized. Complete the Telegram session setup.",
+      TELEGRAM_INVITE_LINK_REQUIRES_JOINED_CHANNEL: "The Telegram account must already be a member of this private channel. Use its private channel link after joining.",
+      TELEGRAM_CHANNEL_PEER_ID_UNAVAILABLE: "Telegram did not return a stable channel ID; this scan cannot be imported safely.",
+      TELEGRAM_CHANNEL_ACCESS_HASH_UNAVAILABLE: "Telegram did not return the account-scoped channel access mapping; this scan cannot be imported safely.",
+      TELEGRAM_SOURCE_MAPPING_WRITE_FAILED: "The private Telegram source mapping store is unavailable. Verify the Phase 3 migration and Worker Supabase service configuration.",
+      TELEGRAM_SOURCE_MAPPING_INVALID: "Telegram returned an invalid private source mapping; refresh the channel scan.",
+      INVALID_TELEGRAM_CHANNEL_SOURCE: "The Telegram channel link or username is invalid.",
+    };
+    return jsonResponse({
+      error: code || "TELEGRAM_SCAN_FAILED",
+      detail: safeErrors[code] || "Telegram channel scan failed. Check channel access and retry.",
+    }, status, origin, env);
+  }
+}
+
 async function handleTelegramStatus(
   request,
   env
@@ -3214,12 +4064,12 @@ async function handleTelegramStatus(
     "TELEGRAM_BOT_TOKEN",
     "SUPABASE_URL",
     "SUPABASE_PUBLISHABLE_KEY",
-    "SUPABASE_SERVICE_ROLE_KEY",
   ];
 
   const missing = requiredKeys.filter(
     (key) => !envString(env, key)
   );
+  try { mediaIndexKey(env); } catch { missing.push("SUPABASE_SECRET_KEY_OR_SERVICE_ROLE_KEY"); }
 
   if (!env?.MEDIA_CACHE) missing.push("MEDIA_CACHE");
 
@@ -3263,7 +4113,8 @@ async function handleTelegramStatus(
       r2CacheConfigured: Boolean(env?.MEDIA_CACHE),
       durableObjectsUsed: false,
       mediaIndexConfigured: Boolean(
-        envString(env, "SUPABASE_URL") && envString(env, "SUPABASE_SERVICE_ROLE_KEY")
+        envString(env, "SUPABASE_URL") &&
+        (envString(env, "SUPABASE_SECRET_KEY") || envString(env, "SUPABASE_SERVICE_ROLE_KEY"))
       ),
       mediaIndexSource: "HJ_WEB_SUPABASE_ONLY",
       missing: finalMissing,
@@ -3372,6 +4223,16 @@ export default {
         "/telegram/messages"
       ) {
         return handleTelegramMessages(
+          request,
+          env
+        );
+      }
+
+      if (
+        url.pathname ===
+        "/telegram/scan"
+      ) {
+        return handleTelegramChannelScan(
           request,
           env
         );

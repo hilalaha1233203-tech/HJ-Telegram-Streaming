@@ -4,6 +4,9 @@ import worker, {
   buildMediaDescriptor,
   buildChunkDescriptor,
   createMediaTicket,
+  serveMtprotoMediaFromR2,
+  persistPrivateTelegramSourceMappings,
+  sanitizeTelegramScanMessages,
 } from "../src/index.js";
 
 const MB = 1024 * 1024;
@@ -74,6 +77,54 @@ const BASE_MEDIA = {
     },
     body: new TextEncoder().encode("%PDF-303!!"),
   },
+  "audio:907": {
+    index: {
+      storage_chat_id: 12345,
+      telegram_message_id: 907,
+      media_kind: "audio",
+      file_id: "fid-a907",
+      file_unique_id: "uid-a907",
+      file_name: "track.mp3",
+      mime_type: "audio/mpeg",
+      file_size: 10,
+      duration: 10,
+      updated_at: "2026-12-11T00:00:00Z",
+    },
+    policy: {
+      id: 907,
+      story_id: 10,
+      access_type: "free",
+      available: true,
+      episode_number: 1,
+      number: 1,
+      telegram_source_peer_id: "-100123456",
+    },
+    body: new TextEncoder().encode("abcdefghij"),
+  },
+  "audio:908": {
+    index: {
+      storage_chat_id: 12345,
+      telegram_message_id: 908,
+      media_kind: "audio",
+      file_id: "fid-a908",
+      file_unique_id: "uid-a908",
+      file_name: "track.mp3",
+      mime_type: "audio/mpeg",
+      file_size: 10,
+      duration: 10,
+      updated_at: "2026-12-11T00:00:00Z",
+    },
+    policy: {
+      id: 908,
+      story_id: 10,
+      access_type: "premium",
+      available: true,
+      episode_number: 2,
+      number: 2,
+      telegram_source_peer_id: "-100123456",
+    },
+    body: new TextEncoder().encode("abcdefghij"),
+  },
   "audio:404": {
     index: {
       storage_chat_id: 12345,
@@ -114,9 +165,11 @@ const state = {
   media: new Map(),
   chunks: new Map(),
   streamingSources: [],
+  sourceMappings: new Map(),
   fileMap: new Map(),
   nextMessageId: 9001,
-  calls: { getFile: 0, file: 0, sendDocument: 0 },
+  calls: { getFile: 0, file: 0, sendDocument: 0, privateMappingApiKeys: [], privateMappingAuthorization: [], streamingMediaReadApiKeys: [], streamingMediaReadAuthorization: [], streamingMediaWriteApiKeys: [], streamingMediaWriteAuthorization: [] },
+  mappingSchemaMode: "phase4",
 };
 
 function cloneBaseMedia() {
@@ -159,9 +212,14 @@ function resetState() {
   state.media = cloneBaseMedia();
   state.chunks = new Map();
   state.streamingSources = [];
+  state.sourceMappings = new Map([
+    ["audio:-100123456:907", { source_access_hash: "987654321", document_id: "7654321", file_size: 10, mime_type: "audio/mpeg", file_name: "track.mp3" }],
+    ["audio:-100123456:908", { source_access_hash: "987654321", document_id: "7654321", file_size: 10, mime_type: "audio/mpeg", file_name: "track.mp3" }],
+  ]);
   state.fileMap = new Map();
   state.nextMessageId = 9001;
-  state.calls = { getFile: 0, file: 0, sendDocument: 0 };
+  state.calls = { getFile: 0, file: 0, sendDocument: 0, privateMappingApiKeys: [], privateMappingAuthorization: [], streamingMediaReadApiKeys: [], streamingMediaReadAuthorization: [], streamingMediaWriteApiKeys: [], streamingMediaWriteAuthorization: [] };
+  state.mappingSchemaMode = "phase4";
 
   for (const item of state.media.values()) {
     state.fileMap.set(item.index.file_id, {
@@ -219,10 +277,14 @@ async function fakeFetch(input, options = {}) {
     }
     if (path === "/rest/v1/streaming_media_sources") {
       if (String(options.method || "GET").toUpperCase() === "POST") {
+        state.calls.streamingMediaWriteApiKeys.push(options.headers?.apikey || options.headers?.get?.("apikey") || "");
+        state.calls.streamingMediaWriteAuthorization.push(options.headers?.Authorization || options.headers?.authorization || options.headers?.get?.("authorization") || "");
         const rows = JSON.parse(String(options.body || "[]"));
         state.streamingSources.push(...rows);
         return json(rows, 201);
       }
+      state.calls.streamingMediaReadApiKeys.push(options.headers?.apikey || options.headers?.get?.("apikey") || "");
+      state.calls.streamingMediaReadAuthorization.push(options.headers?.Authorization || options.headers?.authorization || options.headers?.get?.("authorization") || "");
       const group = String(url.searchParams.get("source_group") || "").replace(/^eq\./, "");
       const rawPart = url.searchParams.get("part_index");
       const originalId = String(url.searchParams.get("original_telegram_message_id") || "").replace(/^eq\./, "");
@@ -233,6 +295,26 @@ async function fakeFetch(input, options = {}) {
       if (originalId) rows = rows.filter((row) => Number(row.original_telegram_message_id) === Number(originalId));
       rows.sort((a, b) => Number(a.part_index) - Number(b.part_index));
       return json(rows);
+    }
+
+    if (path === "/rest/v1/telegram_source_mappings") {
+      state.calls.privateMappingApiKeys.push(options.headers?.apikey || options.headers?.get?.("apikey") || "");
+      state.calls.privateMappingAuthorization.push(options.headers?.Authorization || options.headers?.authorization || options.headers?.get?.("authorization") || "");
+      if (String(options.method || "GET").toUpperCase() === "POST") {
+        const rows = JSON.parse(String(options.body || "[]"));
+        if (state.mappingSchemaMode === "phase3-only" && rows.some((row) => Object.prototype.hasOwnProperty.call(row, "document_id"))) {
+          return json({ code: "PGRST204", message: "Could not find the 'document_id' column in the schema cache" }, 400);
+        }
+        for (const row of rows) {
+          state.sourceMappings.set(row.media_kind + ":" + row.source_peer_id + ":" + row.message_id, row);
+        }
+        return new Response(null, { status: 204 });
+      }
+      const mediaKind = String(url.searchParams.get("media_kind") || "").replace(/^eq\./, "");
+      const sourcePeerId = String(url.searchParams.get("source_peer_id") || "").replace(/^eq\./, "");
+      const messageId = Number(String(url.searchParams.get("message_id") || "").replace(/^eq\./, ""));
+      const row = state.sourceMappings.get(mediaKind + ":" + sourcePeerId + ":" + messageId);
+      return json(row ? [row] : []);
     }
 
     if (path === "/rest/v1/telegram_media_index") {
@@ -260,6 +342,8 @@ async function fakeFetch(input, options = {}) {
       )?.[1];
 
       if (!item) return json([]);
+      const sourcePeerId = url.searchParams.get("telegram_source_peer_id")?.replace(/^eq\./, "");
+      if (sourcePeerId && String(item.policy.telegram_source_peer_id || "") !== sourcePeerId) return json([]);
       return json([item.policy]);
     }
 
@@ -398,7 +482,146 @@ beforeEach(async () => {
   vi.stubGlobal("fetch", vi.fn(fakeFetch));
 });
 
+describe("Private Telegram scan mapping persistence", () => {
+  const page = {
+    sourcePeerId: "-100123456",
+    messages: [{
+      messageId: 501,
+      sourcePeerId: "-100123456",
+      sourceAccessHash: "987654321",
+      documentId: "7654321",
+      size: 2048,
+      mimeType: "audio/mpeg",
+      fileName: "episode-501.mp3",
+    }],
+  };
+
+  it("stores access hashes and Phase 4 document metadata with the service-role key", async () => {
+    const result = await persistPrivateTelegramSourceMappings(env, "audio", page);
+    expect(result).toEqual({ saved: 1, metadataSaved: true });
+    expect(state.sourceMappings.get("audio:-100123456:501")).toMatchObject({
+      source_access_hash: "987654321",
+      document_id: "7654321",
+      file_size: 2048,
+      mime_type: "audio/mpeg",
+      file_name: "episode-501.mp3",
+    });
+    expect(state.calls.privateMappingApiKeys).toContain(env.SUPABASE_SERVICE_ROLE_KEY);
+    expect(state.calls.privateMappingAuthorization).toContain("Bearer " + env.SUPABASE_SERVICE_ROLE_KEY);
+  });
+
+  it("accepts the Supabase sb_secret key when the legacy service-role variable is unset", async () => {
+    const secretOnlyEnv = {
+      ...env,
+      SUPABASE_SECRET_KEY: "sb_secret_test_key",
+      SUPABASE_SERVICE_ROLE_KEY: "",
+    };
+    const result = await persistPrivateTelegramSourceMappings(secretOnlyEnv, "audio", page);
+    expect(result).toEqual({ saved: 1, metadataSaved: true });
+    expect(state.calls.privateMappingApiKeys).toContain("sb_secret_test_key");
+    expect(state.calls.privateMappingAuthorization).toContain("");
+  });
+
+  it("falls back to Phase 3 mapping columns when Phase 4 metadata columns are absent", async () => {
+    state.mappingSchemaMode = "phase3-only";
+    const result = await persistPrivateTelegramSourceMappings(env, "audio", page);
+    expect(result).toEqual({ saved: 1, metadataSaved: false });
+    expect(state.sourceMappings.get("audio:-100123456:501")).toMatchObject({
+      source_access_hash: "987654321",
+    });
+    expect(state.sourceMappings.get("audio:-100123456:501")).not.toHaveProperty("document_id");
+  });
+
+  it("removes account-scoped access hashes from the browser scan payload", () => {
+    const safe = sanitizeTelegramScanMessages(page.messages);
+    expect(safe).toHaveLength(1);
+    expect(safe[0]).not.toHaveProperty("sourceAccessHash");
+    expect(safe[0]).toMatchObject({ messageId: 501, sourcePeerId: "-100123456" });
+  });
+});
+
 describe("Phase 3 Cloudflare streaming worker", () => {
+
+describe("Phase 3 admin channel scan contract", () => {
+  it("rejects anonymous and non-admin channel scan requests", async () => {
+    const anonymous = await request("/telegram/scan?source=@HJStories");
+    expect(anonymous.status).toBe(401);
+    await expect(anonymous.json()).resolves.toMatchObject({ error: "UNAUTHORIZED" });
+
+    const nonAdmin = await request("/telegram/scan?source=@HJStories", {
+      headers: { Authorization: "Bearer regular-user" },
+    });
+    expect(nonAdmin.status).toBe(403);
+    await expect(nonAdmin.json()).resolves.toMatchObject({ error: "FORBIDDEN" });
+  });
+
+  it("validates channel sources and bounded cursors before the MTProto gate", async () => {
+    const invalidSource = await request("/telegram/scan?source=https://example.com/channel", {
+      headers: { Authorization: "Bearer admin" },
+    });
+    expect(invalidSource.status).toBe(400);
+    await expect(invalidSource.json()).resolves.toMatchObject({ error: "INVALID_TELEGRAM_CHANNEL_SOURCE" });
+
+    const invalidCursor = await request("/telegram/scan?source=https://t.me/HJStories&offset_id=-1", {
+      headers: { Authorization: "Bearer admin" },
+    });
+    expect(invalidCursor.status).toBe(400);
+    await expect(invalidCursor.json()).resolves.toMatchObject({ error: "INVALID_TELEGRAM_SCAN_CURSOR" });
+  });
+
+  it("returns an explicit MTProto readiness gate without querying or writing episode data", async () => {
+    const response = await request("/telegram/scan?source=https://t.me/HJStories&limit=100", {
+      headers: { Authorization: "Bearer admin" },
+    });
+    expect(response.status).toBe(503);
+    const payload = await response.json();
+    expect(payload).toMatchObject({ error: "MTPROTO_CONFIG_MISSING" });
+    expect(payload).not.toHaveProperty("liveScanVerified");
+    expect(state.calls.getFile).toBe(0);
+    expect(state.calls.sendDocument).toBe(0);
+  });
+});
+
+describe("Phase 3 channel-pinned playback guard", () => {
+  it("uses the original source peer and refuses to fall back to message-ID-only playback", async () => {
+    state.media.get("audio:101").policy.telegram_source_peer_id = "-100123456";
+    state.sourceMappings.set("audio:-100123456:101", { source_access_hash: "987654" });
+    const response = await request("/audio/message/101?source_peer_id=-100123456", {
+      headers: { Origin: ORIGIN },
+    });
+    expect(response.status).toBe(503);
+    await expect(response.json()).resolves.toMatchObject({
+      error: "MTPROTO_CONFIG_MISSING",
+    });
+    expect(state.calls.getFile).toBe(0);
+    expect(state.calls.privateMappingApiKeys).toContain(env.SUPABASE_SERVICE_ROLE_KEY);
+    expect(state.calls.privateMappingApiKeys).not.toContain(env.SUPABASE_ANON_KEY);
+  });
+
+  it("rejects malformed source peer IDs before attempting media access", async () => {
+    const response = await request("/video/message/202?source_peer_id=202", {
+      headers: { Origin: ORIGIN },
+    });
+    expect(response.status).toBe(400);
+    await expect(response.json()).resolves.toMatchObject({
+      error: "INVALID_TELEGRAM_SOURCE_PEER_ID",
+    });
+    expect(state.calls.getFile).toBe(0);
+  });
+
+  it("binds protected source-pinned tickets to the original Telegram peer ID", async () => {
+    state.media.get("audio:101").policy.telegram_source_peer_id = "-100123456";
+    state.media.get("audio:101").policy.access_type = "premium";
+    state.media.get("audio:101").policy.telegram_source_access_hash = "987654";
+    const response = await request("/media-ticket/audio/message/101?source_peer_id=-100123456", {
+      headers: { Origin: ORIGIN, Authorization: "Bearer admin", "User-Agent": "HJ-Test/1.0" },
+    });
+    expect(response.status).toBe(200);
+    const payload = await response.json();
+    expect(payload.url).toContain("source_peer_id=-100123456");
+    expect(payload.url).toContain("ticket=");
+  });
+});
 
   it("keeps legacy media-index lookup inside HJ Web Supabase only", async () => {
     const response = await request("/audio/message/101");
@@ -408,6 +631,24 @@ describe("Phase 3 Cloudflare streaming worker", () => {
     expect(indexUrl).toBeTruthy();
     expect(indexUrl).toContain(String(env.SUPABASE_URL));
     expect(indexUrl).not.toContain("tvnxwzrergujgvzvvlim.supabase.co");
+  });
+
+  it("uses sb_secret credentials for legacy streaming-source reads without a Bearer JWT", async () => {
+    const secretOnlyEnv = new Proxy(env, {
+      get(target, property) {
+        if (property === "SUPABASE_SECRET_KEY") return "sb_secret_test_key";
+        if (property === "SUPABASE_SERVICE_ROLE_KEY") return "";
+        return Reflect.get(target, property);
+      },
+    });
+    const response = await worker.fetch(
+      new Request("https://worker.test/audio/message/101", { headers: { Origin: ORIGIN } }),
+      secretOnlyEnv
+    );
+    expect(response.status).toBe(200);
+    expect(await readText(response)).toBe("0123456789ABCDEFGHIJ");
+    expect(state.calls.streamingMediaReadApiKeys).toContain("sb_secret_test_key");
+    expect(state.calls.streamingMediaReadAuthorization).toContain("");
   });
 
   it("does R2 MISS -> Telegram -> R2 and then HIT, including Range/seek/HEAD/416", async () => {
@@ -490,6 +731,22 @@ describe("Phase 3 Cloudflare streaming worker", () => {
     });
     expect(document.status).toBe(200);
     expect(await readText(document)).toBe("%PDF-303!!");
+  });
+
+  it("rejects the retired Voroa origin even while its stale binding remains configured", async () => {
+    const retiredOrigin = "https://hj-groups-website.getvoroa.com";
+    const response = await worker.fetch(
+      new Request("https://worker.test/audio/message/101", {
+        method: "OPTIONS",
+        headers: {
+          Origin: retiredOrigin,
+          "Access-Control-Request-Method": "GET",
+        },
+      }),
+      { ...env, CORS_ALLOWED_ORIGINS: retiredOrigin }
+    );
+    expect(response.status).toBe(204);
+    expect(response.headers.get("Access-Control-Allow-Origin")).toBeNull();
   });
 
   it("fails safely for missing media and oversized source without chunks", async () => {
@@ -872,6 +1129,38 @@ describe("verified streaming_media_sources and Telegram admin upload", () => {
     expect(state.streamingSources).toHaveLength(1);
   });
 
+  it("writes legacy streaming upload mappings with sb_secret credentials and no Bearer JWT", async () => {
+    const secretOnlyEnv = new Proxy(env, {
+      get(target, property) {
+        if (property === "SUPABASE_SECRET_KEY") return "sb_secret_test_key";
+        if (property === "SUPABASE_SERVICE_ROLE_KEY") return "";
+        return Reflect.get(target, property);
+      },
+    });
+    const bytes = new TextEncoder().encode("secret-key-upload");
+    const form = new FormData();
+    form.set("file", new File([bytes], "secret-key-episode.mp3", { type: "audio/mpeg" }));
+    form.set("media_kind", "audio");
+    form.set("content_kind", "audio");
+    form.set("source_group", "secretkeygroup01");
+    form.set("part_index", "0");
+    form.set("part_count", "1");
+    form.set("assembled_file_size", String(bytes.byteLength));
+    form.set("file_name", "secret-key-episode.mp3");
+    form.set("mime_type", "audio/mpeg");
+    const response = await worker.fetch(
+      new Request("https://worker.test/admin/media/upload", {
+        method: "POST",
+        headers: { Origin: ORIGIN, Authorization: "Bearer admin" },
+        body: form,
+      }),
+      secretOnlyEnv
+    );
+    expect(response.status).toBe(201);
+    expect(state.calls.streamingMediaWriteApiKeys).toContain("sb_secret_test_key");
+    expect(state.calls.streamingMediaWriteAuthorization).toContain("");
+  });
+
   it("denies anonymous and non-admin upload attempts before Telegram", async () => {
     const makeForm = () => {
       const form = new FormData();
@@ -919,6 +1208,27 @@ describe("verified streaming_media_sources and Telegram admin upload", () => {
       uploadConfigured: false,
       uploadMissing: ["STORAGE_CHAT_ID"],
     });
+  });
+
+  it("recognizes SUPABASE_SECRET_KEY as the private media-index credential", async () => {
+    const secretOnlyEnv = new Proxy(env, {
+      get(target, property) {
+        if (property === "SUPABASE_SECRET_KEY") return "sb_secret_test_key";
+        if (property === "SUPABASE_SERVICE_ROLE_KEY") return "";
+        return Reflect.get(target, property);
+      },
+    });
+    const response = await worker.fetch(
+      new Request("https://worker.test/telegram/status"),
+      secretOnlyEnv
+    );
+    expect(response.status).toBe(200);
+    const payload = await response.json();
+    expect(payload).toMatchObject({
+      ok: true,
+      mediaIndexConfigured: true,
+    });
+    expect(payload.missing).not.toContain("SUPABASE_SECRET_KEY_OR_SERVICE_ROLE_KEY");
   });
 
   it("serves multi-part mappings from streaming_media_sources with verified hashes", async () => {
@@ -1161,3 +1471,199 @@ function base64Url(bytes) {
     .replace(/\//g, "_")
     .replace(/=+$/g, "");
 }
+
+
+describe("Phase 4 MTProto on-demand R2 cache", () => {
+  const sourcePeerId = "-100123456";
+
+  function policy(messageId, overrides = {}) {
+    return {
+      id: 900 + Number(messageId),
+      telegram_source_access_hash: "987654321",
+      telegram_source_document_id: "7654321",
+      telegram_source_file_size: 10,
+      telegram_source_mime_type: "audio/mpeg",
+      telegram_source_file_name: "track.mp3",
+      ...overrides,
+    };
+  }
+
+  function resolverFor(bytes, overrides = {}) {
+    const client = {
+      disconnect: vi.fn(async () => {}),
+      iterDownload: vi.fn(async function* () {
+        const chunks = overrides.chunks || [bytes];
+        for (const chunk of chunks) yield chunk;
+      }),
+    };
+    const document = {
+      id: overrides.documentId || "7654321",
+      size: overrides.documentSize || bytes.byteLength,
+      mimeType: "audio/mpeg",
+      attributes: [{ className: "DocumentAttributeFilename", fileName: "track.mp3" }],
+    };
+    const message = {
+      id: overrides.messageId || 901,
+      file: { size: overrides.fileSize || bytes.byteLength },
+      media: { document },
+    };
+    return {
+      client,
+      message,
+      resolver: vi.fn(async () => ({ client, message, ownsClient: true })),
+    };
+  }
+
+  async function serve(messageId, row, resolver, init = {}) {
+    const request = new Request("https://worker.test/audio/message/" + messageId + "?source_peer_id=" + sourcePeerId, {
+      headers: { Origin: ORIGIN, ...(init.headers || {}) },
+      method: init.method || "GET",
+    });
+    return serveMtprotoMediaFromR2(request, env, "audio", messageId, sourcePeerId, row, ORIGIN, resolver);
+  }
+
+  it("routes source-pinned HEAD through saved metadata without a Telegram connection", async () => {
+    const response = await request("/audio/message/907?source_peer_id=-100123456", {
+      method: "HEAD",
+      headers: { Origin: ORIGIN },
+    });
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Content-Length")).toBe("10");
+    expect(response.headers.get("X-HJ-Telegram-Cache")).toBe("MISS");
+    expect(state.calls.getFile).toBe(0);
+    expect(state.calls.file).toBe(0);
+    expect(await response.text()).toBe("");
+  });
+
+  it("uses safe inferred filenames when Telegram metadata omits a filename", async () => {
+    const bytes = new TextEncoder().encode("abcdefghij");
+    const fake = resolverFor(bytes, { messageId: 910 });
+    const response = await serve(910, policy(910, { telegram_source_file_name: "" }), fake.resolver);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Content-Disposition")).toContain("audio.m4a");
+    expect(await readText(response)).toBe("abcdefghij");
+    expect(fake.resolver).toHaveBeenCalledTimes(1);
+  });
+
+  it("fills R2 on a miss, then serves cache hits and ranges without another MTProto client", async () => {
+    const bytes = new TextEncoder().encode("abcdefghij");
+    const fake = resolverFor(bytes);
+    const first = await serve(901, policy(901), fake.resolver);
+    expect(first.status).toBe(200);
+    expect(first.headers.get("X-HJ-Telegram-Cache")).toBe("HIT");
+    expect(await readText(first)).toBe("abcdefghij");
+    expect(fake.resolver).toHaveBeenCalledTimes(1);
+    expect(fake.client.disconnect).toHaveBeenCalledTimes(1);
+
+    const noSecondConnection = vi.fn(async () => {
+      throw new Error("MTProto must not be called for an R2 cache hit");
+    });
+    const range = await serve(901, policy(901), noSecondConnection, {
+      headers: { Range: "bytes=2-4" },
+    });
+    expect(range.status).toBe(206);
+    expect(range.headers.get("Content-Range")).toBe("bytes 2-4/10");
+    expect(range.headers.get("X-HJ-Telegram-Cache")).toBe("HIT");
+    expect(await readText(range)).toBe("cde");
+    expect(noSecondConnection).not.toHaveBeenCalled();
+
+    const head = await serve(901, policy(901), noSecondConnection, { method: "HEAD" });
+    expect(head.status).toBe(200);
+    expect(head.headers.get("Content-Length")).toBe("10");
+    expect(await head.text()).toBe("");
+    expect(noSecondConnection).not.toHaveBeenCalled();
+  });
+
+  it("does not let a cached premium episode bypass entitlement checks", async () => {
+    const bytes = new TextEncoder().encode("abcdefghij");
+    const fake = resolverFor(bytes, { messageId: 908 });
+    const row = {
+      ...state.media.get("audio:908").policy,
+      telegram_source_access_hash: "987654321",
+      telegram_source_document_id: "7654321",
+      telegram_source_file_size: 10,
+      telegram_source_mime_type: "audio/mpeg",
+      telegram_source_file_name: "track.mp3",
+    };
+    const seeded = await serveMtprotoMediaFromR2(
+      new Request("https://worker.test/audio/message/908?source_peer_id=-100123456"),
+      env,
+      "audio",
+      908,
+      sourcePeerId,
+      row,
+      ORIGIN,
+      fake.resolver
+    );
+    expect(seeded.status).toBe(200);
+    const cached = await env.MEDIA_CACHE.list({ prefix: "streaming-cache/mtproto-media/audio/" });
+    expect(cached.objects.some((object) => object.key.includes("987654321"))).toBe(false);
+
+    const denied = await request("/audio/message/908?source_peer_id=-100123456", {
+      headers: { Origin: ORIGIN },
+    });
+    expect(denied.status).toBe(401);
+    expect(state.calls.getFile).toBe(0);
+  });
+
+  it("answers HEAD on an R2 miss without opening an MTProto session", async () => {
+    const resolver = vi.fn(async () => {
+      throw new Error("HEAD cache miss must not connect to Telegram");
+    });
+    const response = await serve(902, policy(902), resolver, { method: "HEAD" });
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Content-Length")).toBe("10");
+    expect(response.headers.get("X-HJ-Telegram-Cache")).toBe("MISS");
+    expect(resolver).not.toHaveBeenCalled();
+  });
+
+  it("rejects stale Telegram document identity and disconnects the source client", async () => {
+    const bytes = new TextEncoder().encode("abcdefghij");
+    const fake = resolverFor(bytes, { messageId: 903, documentId: "9999999" });
+    const response = await serve(903, policy(903), fake.resolver);
+    expect(response.status).toBe(409);
+    await expect(response.json()).resolves.toMatchObject({ error: "TELEGRAM_SOURCE_METADATA_STALE" });
+    expect(fake.client.disconnect).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects metadata larger than the R2 single-PUT limit before connecting to Telegram", async () => {
+    const resolver = vi.fn(async () => {
+      throw new Error("oversized source must be rejected before MTProto");
+    });
+    const response = await serve(904, policy(904, {
+      telegram_source_file_size: (5 * 1024 * 1024 * 1024) - (5 * 1024 * 1024) + 1,
+    }), resolver);
+    expect(response.status).toBe(413);
+    await expect(response.json()).resolves.toMatchObject({ error: "MTPROTO_R2_SINGLE_PUT_LIMIT" });
+    expect(resolver).not.toHaveBeenCalled();
+  });
+
+  it("does not publish an R2 object when MTProto download startup fails", async () => {
+    const bytes = new TextEncoder().encode("abcdefghij");
+    const fake = resolverFor(bytes, { messageId: 905 });
+    fake.client.iterDownload = vi.fn(async () => {
+      throw new Error("simulated Telegram download startup failure");
+    });
+    const response = await serve(905, policy(905), fake.resolver);
+    expect(response.status).toBe(502);
+    await expect(response.json()).resolves.toMatchObject({ error: "TELEGRAM_SOURCE_DOWNLOAD_START_FAILED" });
+    expect(fake.client.disconnect).toHaveBeenCalledTimes(1);
+    const listed = await env.MEDIA_CACHE.list({ prefix: "streaming-cache/mtproto-media/audio/" });
+    expect(listed.objects).toHaveLength(0);
+  });
+
+  it("coalesces concurrent cache misses within the same Worker isolate", async () => {
+    const bytes = new TextEncoder().encode("abcdefghij");
+    const fake = resolverFor(bytes, { messageId: 906 });
+    const [first, second] = await Promise.all([
+      serve(906, policy(906), fake.resolver),
+      serve(906, policy(906), fake.resolver),
+    ]);
+    expect(first.status).toBe(200);
+    expect(second.status).toBe(200);
+    expect(fake.resolver).toHaveBeenCalledTimes(1);
+    expect(fake.client.disconnect).toHaveBeenCalledTimes(1);
+    expect(await readText(first)).toBe("abcdefghij");
+    expect(await readText(second)).toBe("abcdefghij");
+  });
+});
