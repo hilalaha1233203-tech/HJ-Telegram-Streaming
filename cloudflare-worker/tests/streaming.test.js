@@ -1169,11 +1169,11 @@ describe("verified streaming_media_sources and Telegram admin upload", () => {
       secretOnlyEnv
     );
     expect(response.status).toBe(200);
-    await expect(response.json()).resolves.toMatchObject({
+    const payload = await response.json();
+    expect(payload).toMatchObject({
       ok: true,
       mediaIndexConfigured: true,
     });
-    const payload = await response.clone().json();
     expect(payload.missing).not.toContain("SUPABASE_SECRET_KEY_OR_SERVICE_ROLE_KEY");
   });
 
