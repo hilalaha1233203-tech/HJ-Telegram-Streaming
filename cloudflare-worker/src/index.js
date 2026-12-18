@@ -76,8 +76,10 @@ function mediaIndexUrl(env) {
 }
 
 function mediaIndexKey(env) {
-  const value = envString(env, "SUPABASE_SERVICE_ROLE_KEY");
-  if (!value) throw new Error("Missing SUPABASE_SERVICE_ROLE_KEY.");
+  const value =
+    envString(env, "SUPABASE_SECRET_KEY") ||
+    envString(env, "SUPABASE_SERVICE_ROLE_KEY");
+  if (!value) throw new Error("Missing SUPABASE_SECRET_KEY or SUPABASE_SERVICE_ROLE_KEY.");
   return value;
 }
 
@@ -91,6 +93,7 @@ function episodeChunksUrl(env) {
 function episodeChunksKey(env) {
   return (
     envString(env, "EPISODE_CHUNKS_SUPABASE_SERVICE_ROLE_KEY") ||
+    envString(env, "SUPABASE_SECRET_KEY") ||
     envString(env, "SUPABASE_SERVICE_ROLE_KEY")
   );
 }
