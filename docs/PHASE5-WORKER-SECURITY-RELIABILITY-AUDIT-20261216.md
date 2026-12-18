@@ -54,3 +54,18 @@ Worker PR #15 includes a compatibility fallback to Phase 3-only mapping writes. 
 - **COMPLETED:** Phase 3 Supabase migration applied and verified after owner approval.
 - **REQUIRES MY APPROVAL:** Phase 4 Supabase metadata migration, Worker deployment, secret/binding changes, R2 lifecycle or bucket CORS changes.
 - No production Worker deployment, database migration, media copy, bulk mapping, or HJ-GROUPS-OF-FILES runtime dependency was created.
+
+
+## Section 2 — 2026-12-18 Supabase sb_secret compatibility closure
+
+- Worker PR #15 head now includes commit `a890f71fbf8eb4c9867c8ea637dbbf42f0f43307`.
+- The Worker now uses the configured `SUPABASE_SECRET_KEY` (`sb_secret_*`) or legacy `SUPABASE_SERVICE_ROLE_KEY` consistently for:
+  - private Telegram source-mapping persistence and reads;
+  - existing `streaming_media_sources` lookup and verified upload mapping writes;
+  - `episode_chunks` lookups (existing fallback retained);
+  - `/telegram/status` media-index configuration reporting.
+- For `sb_secret_*`, requests send the opaque key in `apikey` only and do not incorrectly add a JWT Bearer Authorization header. Legacy service-role JWT behavior remains compatible.
+- Added integration coverage for secret-only Worker status, legacy streaming-source reads, and upload mapping writes.
+- Verify run [#50288147030](https://github.com/hilalaha1233203-tech/HJ-Telegram-Streaming/actions/runs/50288147030) on head `a890f71fbf8eb4c9867c8ea637dbbf42f0f43307`: **SUCCESS**; 54 Worker tests passed, syntax/Node compatibility passed, root and Worker production dependency audits found 0 vulnerabilities, Wrangler dry-run passed, and containerless source guard passed.
+- Live Telegram status/CORS workflow steps are informational only; this run does not prove MTProto authorization, channel scan, R2 cache fill, or media playback.
+- No Worker deployment, secret/binding change, R2 mutation, Supabase migration, Telegram session read, or Production change was performed.
