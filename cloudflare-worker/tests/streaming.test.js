@@ -504,6 +504,17 @@ describe("Private Telegram scan mapping persistence", () => {
     expect(state.calls.privateMappingApiKeys).toContain(env.SUPABASE_SERVICE_ROLE_KEY);
   });
 
+  it("accepts the Supabase sb_secret key when the legacy service-role variable is unset", async () => {
+    const secretOnlyEnv = {
+      ...env,
+      SUPABASE_SECRET_KEY: "sb_secret_test_key",
+      SUPABASE_SERVICE_ROLE_KEY: "",
+    };
+    const result = await persistPrivateTelegramSourceMappings(secretOnlyEnv, "audio", page);
+    expect(result).toEqual({ saved: 1, metadataSaved: true });
+    expect(state.calls.privateMappingApiKeys).toContain("sb_secret_test_key");
+  });
+
   it("falls back to Phase 3 mapping columns when Phase 4 metadata columns are absent", async () => {
     state.mappingSchemaMode = "phase3-only";
     const result = await persistPrivateTelegramSourceMappings(env, "audio", page);
