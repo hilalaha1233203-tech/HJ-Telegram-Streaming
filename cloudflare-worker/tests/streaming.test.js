@@ -168,7 +168,7 @@ const state = {
   sourceMappings: new Map(),
   fileMap: new Map(),
   nextMessageId: 9001,
-  calls: { getFile: 0, file: 0, sendDocument: 0, privateMappingApiKeys: [] },
+  calls: { getFile: 0, file: 0, sendDocument: 0, privateMappingApiKeys: [], privateMappingAuthorization: [] },
   mappingSchemaMode: "phase4",
 };
 
@@ -218,7 +218,7 @@ function resetState() {
   ]);
   state.fileMap = new Map();
   state.nextMessageId = 9001;
-  state.calls = { getFile: 0, file: 0, sendDocument: 0, privateMappingApiKeys: [] };
+  state.calls = { getFile: 0, file: 0, sendDocument: 0, privateMappingApiKeys: [], privateMappingAuthorization: [] };
   state.mappingSchemaMode = "phase4";
 
   for (const item of state.media.values()) {
@@ -295,6 +295,7 @@ async function fakeFetch(input, options = {}) {
 
     if (path === "/rest/v1/telegram_source_mappings") {
       state.calls.privateMappingApiKeys.push(options.headers?.apikey || options.headers?.get?.("apikey") || "");
+      state.calls.privateMappingAuthorization.push(options.headers?.Authorization || options.headers?.authorization || options.headers?.get?.("authorization") || "");
       if (String(options.method || "GET").toUpperCase() === "POST") {
         const rows = JSON.parse(String(options.body || "[]"));
         if (state.mappingSchemaMode === "phase3-only" && rows.some((row) => Object.prototype.hasOwnProperty.call(row, "document_id"))) {
@@ -502,6 +503,7 @@ describe("Private Telegram scan mapping persistence", () => {
       file_name: "episode-501.mp3",
     });
     expect(state.calls.privateMappingApiKeys).toContain(env.SUPABASE_SERVICE_ROLE_KEY);
+    expect(state.calls.privateMappingAuthorization).toContain("Bearer " + env.SUPABASE_SERVICE_ROLE_KEY);
   });
 
   it("accepts the Supabase sb_secret key when the legacy service-role variable is unset", async () => {
@@ -513,6 +515,7 @@ describe("Private Telegram scan mapping persistence", () => {
     const result = await persistPrivateTelegramSourceMappings(secretOnlyEnv, "audio", page);
     expect(result).toEqual({ saved: 1, metadataSaved: true });
     expect(state.calls.privateMappingApiKeys).toContain("sb_secret_test_key");
+    expect(state.calls.privateMappingAuthorization).toContain("");
   });
 
   it("falls back to Phase 3 mapping columns when Phase 4 metadata columns are absent", async () => {
