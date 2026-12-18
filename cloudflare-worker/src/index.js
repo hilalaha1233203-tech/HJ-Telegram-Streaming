@@ -3925,10 +3925,14 @@ export async function persistPrivateTelegramSourceMappings(env, type, page) {
   const endpoint = base + "/rest/v1/telegram_source_mappings?on_conflict=media_kind,source_peer_id,message_id";
   const headers = {
     apikey: key,
-    Authorization: "Bearer " + key,
     "Content-Type": "application/json",
     Prefer: "resolution=merge-duplicates,return=minimal",
   };
+  // Supabase sb_secret_* keys are opaque API keys, not JWTs. Send them only
+  // via apikey; legacy service_role JWTs still require Authorization: Bearer.
+  if (!key.startsWith("sb_secret_")) {
+    headers.Authorization = "Bearer " + key;
+  }
   const write = async (payload) => {
     const response = await fetch(endpoint, {
       method: "POST",
