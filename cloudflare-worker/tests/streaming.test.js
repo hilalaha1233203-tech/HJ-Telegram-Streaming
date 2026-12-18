@@ -168,7 +168,7 @@ const state = {
   sourceMappings: new Map(),
   fileMap: new Map(),
   nextMessageId: 9001,
-  calls: { getFile: 0, file: 0, sendDocument: 0, privateMappingApiKeys: [], privateMappingAuthorization: [] },
+  calls: { getFile: 0, file: 0, sendDocument: 0, privateMappingApiKeys: [], privateMappingAuthorization: [], streamingMediaReadApiKeys: [], streamingMediaReadAuthorization: [], streamingMediaWriteApiKeys: [], streamingMediaWriteAuthorization: [] },
   mappingSchemaMode: "phase4",
 };
 
@@ -218,7 +218,7 @@ function resetState() {
   ]);
   state.fileMap = new Map();
   state.nextMessageId = 9001;
-  state.calls = { getFile: 0, file: 0, sendDocument: 0, privateMappingApiKeys: [], privateMappingAuthorization: [] };
+  state.calls = { getFile: 0, file: 0, sendDocument: 0, privateMappingApiKeys: [], privateMappingAuthorization: [], streamingMediaReadApiKeys: [], streamingMediaReadAuthorization: [], streamingMediaWriteApiKeys: [], streamingMediaWriteAuthorization: [] };
   state.mappingSchemaMode = "phase4";
 
   for (const item of state.media.values()) {
@@ -277,10 +277,14 @@ async function fakeFetch(input, options = {}) {
     }
     if (path === "/rest/v1/streaming_media_sources") {
       if (String(options.method || "GET").toUpperCase() === "POST") {
+        state.calls.streamingMediaWriteApiKeys.push(options.headers?.apikey || options.headers?.get?.("apikey") || "");
+        state.calls.streamingMediaWriteAuthorization.push(options.headers?.Authorization || options.headers?.authorization || options.headers?.get?.("authorization") || "");
         const rows = JSON.parse(String(options.body || "[]"));
         state.streamingSources.push(...rows);
         return json(rows, 201);
       }
+      state.calls.streamingMediaReadApiKeys.push(options.headers?.apikey || options.headers?.get?.("apikey") || "");
+      state.calls.streamingMediaReadAuthorization.push(options.headers?.Authorization || options.headers?.authorization || options.headers?.get?.("authorization") || "");
       const group = String(url.searchParams.get("source_group") || "").replace(/^eq\./, "");
       const rawPart = url.searchParams.get("part_index");
       const originalId = String(url.searchParams.get("original_telegram_message_id") || "").replace(/^eq\./, "");
@@ -627,6 +631,24 @@ describe("Phase 3 channel-pinned playback guard", () => {
     expect(indexUrl).toBeTruthy();
     expect(indexUrl).toContain(String(env.SUPABASE_URL));
     expect(indexUrl).not.toContain("tvnxwzrergujgvzvvlim.supabase.co");
+  });
+
+  it("uses sb_secret credentials for legacy streaming-source reads without a Bearer JWT", async () => {
+    const secretOnlyEnv = new Proxy(env, {
+      get(target, property) {
+        if (property === "SUPABASE_SECRET_KEY") return "sb_secret_test_key";
+        if (property === "SUPABASE_SERVICE_ROLE_KEY") return "";
+        return Reflect.get(target, property);
+      },
+    });
+    const response = await worker.fetch(
+      new Request("https://worker.test/audio/message/101", { headers: { Origin: ORIGIN } }),
+      secretOnlyEnv
+    );
+    expect(response.status).toBe(200);
+    expect(await readText(response)).toBe("0123456789ABCDEFGHIJ");
+    expect(state.calls.streamingMediaReadApiKeys).toContain("sb_secret_test_key");
+    expect(state.calls.streamingMediaReadAuthorization).toContain("");
   });
 
   it("does R2 MISS -> Telegram -> R2 and then HIT, including Range/seek/HEAD/416", async () => {
@@ -1105,6 +1127,38 @@ describe("verified streaming_media_sources and Telegram admin upload", () => {
     await expect(retry.json()).resolves.toMatchObject({ reused: true });
     expect(state.calls.sendDocument).toBe(1);
     expect(state.streamingSources).toHaveLength(1);
+  });
+
+  it("writes legacy streaming upload mappings with sb_secret credentials and no Bearer JWT", async () => {
+    const secretOnlyEnv = new Proxy(env, {
+      get(target, property) {
+        if (property === "SUPABASE_SECRET_KEY") return "sb_secret_test_key";
+        if (property === "SUPABASE_SERVICE_ROLE_KEY") return "";
+        return Reflect.get(target, property);
+      },
+    });
+    const bytes = new TextEncoder().encode("secret-key-upload");
+    const form = new FormData();
+    form.set("file", new File([bytes], "secret-key-episode.mp3", { type: "audio/mpeg" }));
+    form.set("media_kind", "audio");
+    form.set("content_kind", "audio");
+    form.set("source_group", "secretkeygroup01");
+    form.set("part_index", "0");
+    form.set("part_count", "1");
+    form.set("assembled_file_size", String(bytes.byteLength));
+    form.set("file_name", "secret-key-episode.mp3");
+    form.set("mime_type", "audio/mpeg");
+    const response = await worker.fetch(
+      new Request("https://worker.test/admin/media/upload", {
+        method: "POST",
+        headers: { Origin: ORIGIN, Authorization: "Bearer admin" },
+        body: form,
+      }),
+      secretOnlyEnv
+    );
+    expect(response.status).toBe(201);
+    expect(state.calls.streamingMediaWriteApiKeys).toContain("sb_secret_test_key");
+    expect(state.calls.streamingMediaWriteAuthorization).toContain("");
   });
 
   it("denies anonymous and non-admin upload attempts before Telegram", async () => {
