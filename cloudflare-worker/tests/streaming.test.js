@@ -1156,6 +1156,27 @@ describe("verified streaming_media_sources and Telegram admin upload", () => {
     });
   });
 
+  it("recognizes SUPABASE_SECRET_KEY as the private media-index credential", async () => {
+    const secretOnlyEnv = new Proxy(env, {
+      get(target, property) {
+        if (property === "SUPABASE_SECRET_KEY") return "sb_secret_test_key";
+        if (property === "SUPABASE_SERVICE_ROLE_KEY") return "";
+        return Reflect.get(target, property);
+      },
+    });
+    const response = await worker.fetch(
+      new Request("https://worker.test/telegram/status"),
+      secretOnlyEnv
+    );
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({
+      ok: true,
+      mediaIndexConfigured: true,
+    });
+    const payload = await response.clone().json();
+    expect(payload.missing).not.toContain("SUPABASE_SECRET_KEY_OR_SERVICE_ROLE_KEY");
+  });
+
   it("serves multi-part mappings from streaming_media_sources with verified hashes", async () => {
     const totalSize = TELEGRAM_CHUNK_LIMIT_BYTES_FOR_TEST + 1;
     const originalId = 9100;
