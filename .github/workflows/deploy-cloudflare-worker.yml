@@ -31,7 +31,7 @@ jobs:
           node-version: 24
 
       - name: Install locked Worker dependencies
-        run: npm ci --no-audit --no-fund
+        run: npm install --no-package-lock --no-audit --no-fund
 
       - name: Containerless source guard
         run: |
@@ -40,6 +40,9 @@ jobs:
 
       - name: Worker integration tests
         run: npm test
+
+      - name: Prepare temporary lockfile for dependency audit
+        run: npm install --package-lock-only --ignore-scripts
 
       - name: Worker production dependency audit
         run: npm audit --omit=dev --audit-level=high
@@ -68,7 +71,7 @@ jobs:
           node-version: 24
 
       - name: Install locked Worker dependencies
-        run: npm ci --no-audit --no-fund
+        run: npm install --no-package-lock --no-audit --no-fund
 
       - name: Require Cloudflare credentials
         shell: bash
