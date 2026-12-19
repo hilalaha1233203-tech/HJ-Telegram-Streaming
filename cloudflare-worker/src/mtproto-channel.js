@@ -111,18 +111,27 @@ export async function scanTelegramChannel({ env, source, type = "audio", limit =
     error.code = "INVALID_TELEGRAM_CHANNEL_SOURCE";
     throw error;
   }
-  if (normalizedSource.kind === "invite") {
-    const error = new Error("Private invite links must already be joined by the authorized Telegram account; use the channel's private t.me/c link after joining.");
-    error.code = "TELEGRAM_INVITE_LINK_REQUIRES_JOINED_CHANNEL";
-    throw error;
-  }
-
   const safeLimit = Math.min(100, Math.max(1, Number(limit) || 100));
   const safeOffset = Math.max(0, Number(offsetId) || 0);
   const ownsClient = !clientOverride;
   const client = clientOverride || await getAuthorizedMtprotoClient(env, clientFactory, sessionFactory);
   try {
-    const entity = await client.getEntity(normalizedSource.value);
+    let entity;
+    if (normalizedSource.kind === "invite") {
+      // Check membership without joining. Telegram returns ChatInviteAlready with
+      // a chat only when this authorized account is already a member.
+      const inviteState = await client.invoke(
+        new Api.messages.CheckChatInvite({ hash: normalizedSource.value })
+      );
+      if (!inviteState?.chat) {
+        const error = new Error("The authorized Telegram account must join this private channel before it can be scanned.");
+        error.code = "TELEGRAM_INVITE_LINK_REQUIRES_JOINED_CHANNEL";
+        throw error;
+      }
+      entity = await client.getEntity(inviteState.chat);
+    } else {
+      entity = await client.getEntity(normalizedSource.value);
+    }
     const sourcePeerId = normalizeTelegramPeerId(entity?.id ?? entity?.channelId);
     const sourceAccessHash = String(entity?.accessHash ?? entity?.access_hash ?? "").trim();
     if (!sourcePeerId) {
@@ -168,7 +177,7 @@ export async function scanTelegramChannel({ env, source, type = "audio", limit =
       ...page,
       sourcePeerId,
       sourceAccessHash,
-      source: normalizedSource.value,
+      source: normalizedSource.kind === "invite" ? sourcePeerId : normalizedSource.value,
       scannedCount: filtered.length,
     };
   } finally {
