@@ -1540,7 +1540,7 @@ function applyCors(headers, origin, env) {
         parsed.origin === origin &&
         !parsed.username &&
         !parsed.password &&
-        /^[a-f0-9]{8}\.hj-groups-web\.pages\.dev$/.test(parsed.hostname)
+        /^(?:[a-f0-9]{8}|[a-z0-9](?:[a-z0-9-]{0,26}[a-z0-9])?)\.hj-groups-web\.pages\.dev$/.test(parsed.hostname)
       );
     } catch {
       return false;
