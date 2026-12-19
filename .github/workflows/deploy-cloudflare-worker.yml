@@ -3,6 +3,11 @@ name: Verify and deploy HJ Telegram Cloudflare Worker
 on:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
+    paths:
+      - "cloudflare-worker/**"
+      - ".github/workflows/deploy-cloudflare-worker.yml"
   workflow_dispatch:
     inputs:
       deploy:
