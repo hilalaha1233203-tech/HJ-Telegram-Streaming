@@ -1,10 +1,12 @@
-name: Verify and manually deploy HJ Telegram Cloudflare Worker
+name: Verify and deploy HJ Telegram Cloudflare Worker
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       deploy:
-        description: "Deploy this reviewed Worker version to Production (requires separate owner approval)"
+        description: "Deploy this reviewed Worker version to Production"
         required: true
         type: boolean
         default: false
@@ -28,8 +30,8 @@ jobs:
         with:
           node-version: 24
 
-      - name: Install Worker dependencies
-        run: npm install --no-package-lock
+      - name: Install locked Worker dependencies
+        run: npm ci --no-audit --no-fund
 
       - name: Containerless source guard
         run: |
@@ -39,11 +41,14 @@ jobs:
       - name: Worker integration tests
         run: npm test
 
+      - name: Worker production dependency audit
+        run: npm audit --omit=dev --audit-level=high
+
       - name: Wrangler dry run
-        run: npx wrangler@4.146.0 deploy --dry-run --outdir .wrangler-dry-run
+        run: npx wrangler@4.173.1 deploy --dry-run --outdir .wrangler-dry-run
 
   deploy:
-    if: github.event_name == 'workflow_dispatch' && inputs.deploy == true
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && inputs.deploy == true)
     needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -62,8 +67,8 @@ jobs:
         with:
           node-version: 24
 
-      - name: Install Worker dependencies
-        run: npm install --no-package-lock
+      - name: Install locked Worker dependencies
+        run: npm ci --no-audit --no-fund
 
       - name: Require Cloudflare credentials
         shell: bash
@@ -75,6 +80,6 @@ jobs:
           fi
 
       - name: Deploy reviewed Worker
-        run: npx wrangler@4.146.0 deploy
+        run: npx wrangler@4.173.1 deploy
 
 # R2 lifecycle changes are intentionally separate and are never applied by this workflow.
