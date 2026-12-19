@@ -733,6 +733,48 @@ describe("Phase 3 channel-pinned playback guard", () => {
     expect(await readText(document)).toBe("%PDF-303!!");
   });
 
+  it("allows only valid HTTPS Cloudflare Pages preview deployment origins", async () => {
+    for (const previewOrigin of [
+      "https://26e31719.hj-groups-web.pages.dev",
+      "https://feat-hj-ui-refresh-20261219.hj-groups-web.pages.dev",
+    ]) {
+      const allowed = await worker.fetch(
+        new Request("https://worker.test/audio/message/101", {
+          method: "OPTIONS",
+          headers: {
+            Origin: previewOrigin,
+            "Access-Control-Request-Method": "GET",
+          },
+        }),
+        env
+      );
+      expect(allowed.status).toBe(204);
+      expect(allowed.headers.get("Access-Control-Allow-Origin")).toBe(previewOrigin);
+    }
+
+    for (const rejectedOrigin of [
+      "http://26e31719.hj-groups-web.pages.dev",
+      "https://-invalid.hj-groups-web.pages.dev",
+      "https://invalid-.hj-groups-web.pages.dev",
+      "https://bad..branch.hj-groups-web.pages.dev",
+      "https://26e31719.hj-groups-web.pages.dev.attacker.test",
+      "https://evil.hj-groups-web.pages.dev.attacker.test",
+    ]) {
+      const response = await worker.fetch(
+        new Request("https://worker.test/audio/message/101", {
+          method: "OPTIONS",
+          headers: {
+            Origin: rejectedOrigin,
+            "Access-Control-Request-Method": "GET",
+          },
+        }),
+        env
+      );
+      expect(response.status).toBe(204);
+      expect(response.headers.get("Access-Control-Allow-Origin")).toBeNull();
+    }
+  });
+
   it("rejects the retired Voroa origin even while its stale binding remains configured", async () => {
     const retiredOrigin = "https://hj-groups-website.getvoroa.com";
     const response = await worker.fetch(
