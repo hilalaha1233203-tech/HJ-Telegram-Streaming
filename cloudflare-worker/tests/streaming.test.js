@@ -734,23 +734,29 @@ describe("Phase 3 channel-pinned playback guard", () => {
   });
 
   it("allows only valid HTTPS Cloudflare Pages preview deployment origins", async () => {
-    const previewOrigin = "https://26e31719.hj-groups-web.pages.dev";
-    const allowed = await worker.fetch(
-      new Request("https://worker.test/audio/message/101", {
-        method: "OPTIONS",
-        headers: {
-          Origin: previewOrigin,
-          "Access-Control-Request-Method": "GET",
-        },
-      }),
-      env
-    );
-    expect(allowed.status).toBe(204);
-    expect(allowed.headers.get("Access-Control-Allow-Origin")).toBe(previewOrigin);
+    for (const previewOrigin of [
+      "https://26e31719.hj-groups-web.pages.dev",
+      "https://feat-hj-ui-refresh-20261219.hj-groups-web.pages.dev",
+    ]) {
+      const allowed = await worker.fetch(
+        new Request("https://worker.test/audio/message/101", {
+          method: "OPTIONS",
+          headers: {
+            Origin: previewOrigin,
+            "Access-Control-Request-Method": "GET",
+          },
+        }),
+        env
+      );
+      expect(allowed.status).toBe(204);
+      expect(allowed.headers.get("Access-Control-Allow-Origin")).toBe(previewOrigin);
+    }
 
     for (const rejectedOrigin of [
       "http://26e31719.hj-groups-web.pages.dev",
-      "https://not-a-hash.hj-groups-web.pages.dev",
+      "https://-invalid.hj-groups-web.pages.dev",
+      "https://invalid-.hj-groups-web.pages.dev",
+      "https://bad..branch.hj-groups-web.pages.dev",
       "https://26e31719.hj-groups-web.pages.dev.attacker.test",
       "https://evil.hj-groups-web.pages.dev.attacker.test",
     ]) {
