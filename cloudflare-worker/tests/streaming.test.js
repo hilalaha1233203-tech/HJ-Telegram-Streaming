@@ -1880,6 +1880,28 @@ describe("Playback session guard", () => {
     expect(otherDevice.requests).toBe(1);
   });
 
+  it("enforces the device media-request cooldown on real media routes", async () => {
+    const ip = "198.51.100.211";
+    const listenerId = "device-media-route-000001";
+    let last;
+
+    for (let index = 0; index < 181; index += 1) {
+      last = await request("/audio/message/99999?listener_id=" + listenerId, {
+        headers: { "CF-Connecting-IP": ip, "User-Agent": "HJ media rate test browser" },
+      });
+      if (index < 180) expect(last.status).toBe(404);
+    }
+
+    expect(last.status).toBe(429);
+    expect(last.headers.get("Retry-After")).toBe("60");
+    await expect(last.json()).resolves.toMatchObject({ error: "DEVICE_COOLDOWN", limit: 180 });
+
+    const otherDevice = await request("/audio/message/99999?listener_id=device-media-route-000002", {
+      headers: { "CF-Connecting-IP": ip, "User-Agent": "HJ media rate test browser" },
+    });
+    expect(otherDevice.status).toBe(404);
+  });
+
   it("requires the Cloudflare client IP rather than sharing an unknown-IP bucket", async () => {
     const response = await request("/listener/start?kind=audio&messageId=902&listenerId=device-no-ip-00001", {
       method: "POST",
