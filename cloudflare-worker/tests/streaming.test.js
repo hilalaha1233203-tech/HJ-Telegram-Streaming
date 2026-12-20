@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { env } from "cloudflare:workers";
+import { inferMimeType } from "../src/pure.js";
 import worker, {
   buildMediaDescriptor,
   buildChunkDescriptor,
@@ -76,6 +77,25 @@ const BASE_MEDIA = {
       access_type: "free",
     },
     body: new TextEncoder().encode("%PDF-303!!"),
+  },
+  "document:304": {
+    index: {
+      storage_chat_id: 12345,
+      telegram_message_id: 304,
+      media_kind: "document",
+      file_id: "fid-d304",
+      file_unique_id: "uid-d304",
+      file_name: "book-304.epub",
+      mime_type: "application/epub+zip",
+      file_size: 8,
+      updated_at: "2026-12-20T00:00:00Z",
+    },
+    policy: {
+      id: 304,
+      access_type: "free",
+      available: true,
+    },
+    body: new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x45, 0x50, 0x55, 0x42]),
   },
   "audio:907": {
     index: {
@@ -510,6 +530,47 @@ describe("Private Telegram scan mapping persistence", () => {
     expect(state.calls.privateMappingAuthorization).toContain("Bearer " + env.SUPABASE_SERVICE_ROLE_KEY);
   });
 
+  it("persists PDF and EPUB source mappings as Telegram documents", async () => {
+    const documentPage = {
+      sourcePeerId: "-100123456",
+      messages: [
+        {
+          messageId: 502,
+          sourcePeerId: "-100123456",
+          sourceAccessHash: "987654321",
+          documentId: "7654322",
+          size: 4096,
+          mimeType: "application/pdf",
+          fileName: "novel.pdf",
+        },
+        {
+          messageId: 503,
+          sourcePeerId: "-100123456",
+          sourceAccessHash: "987654321",
+          documentId: "7654323",
+          size: 8192,
+          mimeType: "application/epub+zip",
+          fileName: "novel.epub",
+        },
+      ],
+    };
+
+    const result = await persistPrivateTelegramSourceMappings(env, "document", documentPage);
+    expect(result).toEqual({ saved: 2, metadataSaved: true });
+    expect(state.sourceMappings.get("document:-100123456:502")).toMatchObject({
+      media_kind: "document",
+      document_id: "7654322",
+      mime_type: "application/pdf",
+      file_name: "novel.pdf",
+    });
+    expect(state.sourceMappings.get("document:-100123456:503")).toMatchObject({
+      media_kind: "document",
+      document_id: "7654323",
+      mime_type: "application/epub+zip",
+      file_name: "novel.epub",
+    });
+  });
+
   it("accepts the Supabase sb_secret key when the legacy service-role variable is unset", async () => {
     const secretOnlyEnv = {
       ...env,
@@ -730,7 +791,25 @@ describe("Phase 3 channel-pinned playback guard", () => {
       headers: { Origin: ORIGIN },
     });
     expect(document.status).toBe(200);
+    expect(document.headers.get("Content-Type")).toBe("application/pdf");
     expect(await readText(document)).toBe("%PDF-303!!");
+
+    const epub = await request("/document/message/304", {
+      headers: { Origin: ORIGIN },
+    });
+    expect(epub.status).toBe(200);
+    expect(epub.headers.get("Content-Type")).toBe("application/epub+zip");
+    expect(await epub.arrayBuffer()).toHaveProperty("byteLength", 8);
+  });
+
+  it("does not expose full protected Telegram documents through an unconfigured preview route", async () => {
+    const response = await request("/document/preview/message/303", {
+      headers: { Origin: ORIGIN },
+    });
+    expect(response.status).toBe(501);
+    const payload = await response.json();
+    expect(payload.error).toBe("DOCUMENT_PREVIEW_NOT_CONFIGURED");
+    expect(payload.detail).toMatch(/preview derivative has not been configured/i);
   });
 
   it("allows only valid HTTPS Cloudflare Pages preview deployment origins", async () => {
@@ -808,15 +887,17 @@ describe("Phase 3 channel-pinned playback guard", () => {
     expect(state.calls.getFile).toBe(0);
   });
 
-  it("keeps listener endpoints compatible without state or Durable Objects", async () => {
-    for (const name of ["start", "heartbeat", "end"]) {
-      const response = await request("/listener/" + name, {
-        method: "POST",
-        headers: { Origin: ORIGIN },
-      });
-      expect(response.status).toBe(200);
-      await expect(response.json()).resolves.toEqual({ ok: true });
-    }
+  it("requires a device identity before allocating a playback session", async () => {
+    const response = await request("/listener/start?kind=audio&messageId=101", {
+      method: "POST",
+      headers: {
+        Origin: ORIGIN,
+        "CF-Connecting-IP": "198.51.100.212",
+        "User-Agent": "HJ test browser",
+      },
+    });
+    expect(response.status).toBe(400);
+    await expect(response.json()).resolves.toMatchObject({ error: "PLAYBACK_DEVICE_ID_REQUIRED" });
   });
 
   it("preserves ticket expiry, user binding, user-agent binding and protected access", async () => {
@@ -1707,5 +1788,287 @@ describe("Phase 4 MTProto on-demand R2 cache", () => {
     expect(fake.client.disconnect).toHaveBeenCalledTimes(1);
     expect(await readText(first)).toBe("abcdefghij");
     expect(await readText(second)).toBe("abcdefghij");
+  });
+});
+
+
+describe("Playback session guard", () => {
+  it("limits five active sessions per public IP and releases slots on end", async () => {
+    const ip = "198.51.100.210";
+    const sessions = [];
+    for (let index = 0; index < 5; index += 1) {
+      const listenerId = "device-" + String(index).padStart(16, "0");
+      const response = await request("/listener/start?kind=audio&messageId=" + (700 + index) + "&listenerId=" + listenerId, {
+        method: "POST",
+        headers: { "CF-Connecting-IP": ip, "User-Agent": "HJ test browser" },
+      });
+      expect(response.status).toBe(200);
+      const payload = await response.json();
+      expect(payload).toMatchObject({ ok: true, maxSessions: 5 });
+      sessions.push({ sessionId: payload.sessionId, listenerId });
+    }
+
+    const blocked = await request("/listener/start?kind=audio&messageId=799&listenerId=device-0000000000000006", {
+      method: "POST",
+      headers: { "CF-Connecting-IP": ip, "User-Agent": "HJ test browser" },
+    });
+    expect(blocked.status).toBe(429);
+    expect(blocked.headers.get("Retry-After")).toBe("120");
+    await expect(blocked.json()).resolves.toMatchObject({ error: "ACTIVE_SESSION_LIMIT", maxSessions: 5 });
+
+    const heartbeat = await request("/listener/heartbeat?kind=audio&messageId=700&sessionId=" + sessions[0].sessionId + "&listenerId=" + sessions[0].listenerId, {
+      method: "POST",
+      headers: { "CF-Connecting-IP": ip, "User-Agent": "HJ test browser" },
+    });
+    expect(heartbeat.status).toBe(200);
+
+    const ended = await request("/listener/end?kind=audio&messageId=700&sessionId=" + sessions[0].sessionId + "&listenerId=" + sessions[0].listenerId, {
+      method: "POST",
+      headers: { "CF-Connecting-IP": ip, "User-Agent": "HJ test browser" },
+    });
+    expect(ended.status).toBe(200);
+
+    const allowed = await request("/listener/start?kind=document&messageId=800&listenerId=device-0000000000000006", {
+      method: "POST",
+      headers: { "CF-Connecting-IP": ip, "User-Agent": "HJ test browser" },
+    });
+    expect(allowed.status).toBe(200);
+  });
+
+  it("applies the one-minute cooldown to the offending device only", async () => {
+    const ip = "198.51.100.211";
+    const listenerId = "device-abuse-00000001";
+    let last;
+    for (let index = 0; index < 5; index += 1) {
+      last = await request("/listener/start?kind=audio&messageId=900&listenerId=" + listenerId + "&ticket=invalid-ticket", {
+        method: "POST",
+        headers: { "CF-Connecting-IP": ip, "User-Agent": "HJ abuse test browser" },
+      });
+    }
+    expect(last.status).toBe(429);
+    expect(last.headers.get("Retry-After")).toBe("60");
+    await expect(last.json()).resolves.toMatchObject({ error: "DEVICE_COOLDOWN", retryAfter: 60 });
+
+    const otherDevice = await request("/listener/start?kind=audio&messageId=901&listenerId=device-clean-00000001", {
+      method: "POST",
+      headers: { "CF-Connecting-IP": ip, "User-Agent": "HJ clean test browser" },
+    });
+    expect(otherDevice.status).toBe(200);
+  });
+
+  it("evicts the oldest idle lease before rejecting a sixth playback session", async () => {
+    const guardName = "playback-idle-eviction-test-" + crypto.randomUUID();
+    const guard = env.PLAYBACK_GUARD.get(env.PLAYBACK_GUARD.idFromName(guardName));
+    const first = await guard.startSession({
+      sessionId: "old-idle-session",
+      deviceHash: "old-idle-device",
+      kind: "audio",
+      messageId: 1,
+      now: 1_000,
+      maxSessions: 5,
+      idleTtlMs: 120_000,
+    });
+    expect(first.ok).toBe(true);
+
+    for (let index = 1; index < 5; index += 1) {
+      const active = await guard.startSession({
+        sessionId: "active-session-" + index,
+        deviceHash: "active-device-" + index,
+        kind: "audio",
+        messageId: index + 1,
+        now: 50_000 + index,
+        maxSessions: 5,
+        idleTtlMs: 120_000,
+      });
+      expect(active.ok).toBe(true);
+    }
+
+    const sixth = await guard.startSession({
+      sessionId: "sixth-session",
+      deviceHash: "sixth-device",
+      kind: "audio",
+      messageId: 6,
+      now: 102_000,
+      maxSessions: 5,
+      idleTtlMs: 120_000,
+    });
+    expect(sixth).toMatchObject({ ok: true, activeSessions: 5 });
+    await expect(guard.heartbeat({
+      sessionId: "old-idle-session",
+      deviceHash: "old-idle-device",
+      now: 102_001,
+      idleTtlMs: 120_000,
+    })).resolves.toMatchObject({ ok: false });
+  });
+
+  it("cools down only a device that opens an abnormal burst of playback sessions", async () => {
+    const guardName = "playback-burst-test-" + crypto.randomUUID();
+    const guard = env.PLAYBACK_GUARD.get(env.PLAYBACK_GUARD.idFromName(guardName));
+    let last;
+
+    for (let index = 0; index < 15; index += 1) {
+      last = await guard.startSession({
+        sessionId: "burst-session-" + index,
+        deviceHash: "burst-device",
+        kind: "audio",
+        messageId: 1_000 + index,
+        now: 10_000 + index,
+        maxSessions: 5,
+        idleTtlMs: 60_000,
+      });
+      if (index < 14) expect(last.ok).toBe(true);
+    }
+
+    expect(last).toMatchObject({ ok: false, error: "DEVICE_COOLDOWN", retryAfterMs: 60_000 });
+    await expect(guard.checkCooldown("burst-device", 10_100)).resolves.toMatchObject({ cooldownUntil: 70_014 });
+
+    const otherDevice = await guard.startSession({
+      sessionId: "other-device-session",
+      deviceHash: "unaffected-device",
+      kind: "audio",
+      messageId: 2_000,
+      now: 10_100,
+      maxSessions: 5,
+      idleTtlMs: 60_000,
+    });
+    expect(otherDevice.ok).toBe(true);
+  });
+
+  it("cools down only a device that exceeds the media-request burst threshold", async () => {
+    const guardName = "playback-media-rate-test-" + crypto.randomUUID();
+    const guard = env.PLAYBACK_GUARD.get(env.PLAYBACK_GUARD.idFromName(guardName));
+    let last;
+
+    for (let index = 0; index < 181; index += 1) {
+      last = await guard.recordMediaRequest("media-rate-device", "audio", 20_000 + index, 180);
+      if (index < 180) expect(last.cooldownUntil).toBe(0);
+    }
+
+    expect(last).toMatchObject({ cooldownUntil: 80_180, requests: 181 });
+    await expect(guard.checkCooldown("media-rate-device", 20_200)).resolves.toMatchObject({ cooldownUntil: 80_180 });
+
+    const otherDevice = await guard.recordMediaRequest("unaffected-media-device", "audio", 20_200, 180);
+    expect(otherDevice.cooldownUntil).toBe(0);
+    expect(otherDevice.requests).toBe(1);
+  });
+
+  it("enforces the device media-request cooldown on real media routes", async () => {
+    const ip = "198.51.100.211";
+    const listenerId = "device-media-route-000001";
+    let last;
+
+    for (let index = 0; index < 181; index += 1) {
+      last = await request("/audio/message/99999?listener_id=" + listenerId, {
+        headers: { "CF-Connecting-IP": ip, "User-Agent": "HJ media rate test browser" },
+      });
+      if (index < 180) expect(last.status).toBe(404);
+    }
+
+    expect(last.status).toBe(429);
+    expect(last.headers.get("Retry-After")).toBe("60");
+    await expect(last.json()).resolves.toMatchObject({ error: "DEVICE_COOLDOWN", limit: 180 });
+
+    const otherDevice = await request("/audio/message/99999?listener_id=device-media-route-000002", {
+      headers: { "CF-Connecting-IP": ip, "User-Agent": "HJ media rate test browser" },
+    });
+    expect(otherDevice.status).toBe(404);
+  });
+
+  it("requires the Cloudflare client IP rather than sharing an unknown-IP bucket", async () => {
+    const response = await request("/listener/start?kind=audio&messageId=902&listenerId=device-no-ip-00001", {
+      method: "POST",
+      headers: { "User-Agent": "HJ test browser" },
+    });
+    expect(response.status).toBe(503);
+    await expect(response.json()).resolves.toMatchObject({ error: "PLAYBACK_GUARD_UNAVAILABLE" });
+  });
+});
+
+
+describe("Telegram document MIME inference", () => {
+  it("preserves PDF and EPUB content types for Telegram documents", () => {
+    const pdf = { attributes: [{ className: "DocumentAttributeFilename", fileName: "story.pdf" }] };
+    const epub = { attributes: [{ className: "DocumentAttributeFilename", fileName: "story.epub" }] };
+    expect(inferMimeType(pdf, "document")).toBe("application/pdf");
+    expect(inferMimeType(epub, "document")).toBe("application/epub+zip");
+  });
+});
+
+describe("Cross-isolate cache fill coordination", () => {
+  it("allows only one Worker isolate to own a cache-fill lock at a time", async () => {
+    const coordinatorName = "cache-lock-test-" + crypto.randomUUID();
+    const coordinator = env.PLAYBACK_GUARD.get(env.PLAYBACK_GUARD.idFromName(coordinatorName));
+
+    const first = await coordinator.acquireCacheFill({
+      ownerToken: "owner-a",
+      now: 1_000,
+      leaseMs: 10_000,
+    });
+    expect(first.acquired).toBe(true);
+
+    const blocked = await coordinator.acquireCacheFill({
+      ownerToken: "owner-b",
+      now: 2_000,
+      leaseMs: 10_000,
+    });
+    expect(blocked.acquired).toBe(false);
+
+    const wrongRelease = await coordinator.releaseCacheFill({ ownerToken: "owner-b" });
+    expect(wrongRelease.released).toBe(false);
+
+    const released = await coordinator.releaseCacheFill({ ownerToken: "owner-a" });
+    expect(released.released).toBe(true);
+
+    const nextOwner = await coordinator.acquireCacheFill({
+      ownerToken: "owner-b",
+      now: 2_000,
+      leaseMs: 10_000,
+    });
+    expect(nextOwner.acquired).toBe(true);
+  });
+
+  it("renews a long-running cache-fill lease before another isolate can take ownership", async () => {
+    const coordinatorName = "cache-lock-renew-test-" + crypto.randomUUID();
+    const coordinator = env.PLAYBACK_GUARD.get(env.PLAYBACK_GUARD.idFromName(coordinatorName));
+
+    const first = await coordinator.acquireCacheFill({
+      ownerToken: "long-owner",
+      now: 1_000,
+      leaseMs: 5_000,
+    });
+    expect(first.acquired).toBe(true);
+
+    const renewed = await coordinator.renewCacheFill({
+      ownerToken: "long-owner",
+      now: 4_000,
+      leaseMs: 5_000,
+    });
+    expect(renewed).toMatchObject({ renewed: true, expiresAt: 9_000 });
+
+    const blocked = await coordinator.acquireCacheFill({
+      ownerToken: "second-owner",
+      now: 7_000,
+      leaseMs: 5_000,
+    });
+    expect(blocked.acquired).toBe(false);
+  });
+
+  it("reclaims a cache-fill lock after its lease expires", async () => {
+    const coordinatorName = "cache-lock-expiry-test-" + crypto.randomUUID();
+    const coordinator = env.PLAYBACK_GUARD.get(env.PLAYBACK_GUARD.idFromName(coordinatorName));
+
+    const first = await coordinator.acquireCacheFill({
+      ownerToken: "owner-old",
+      now: 1_000,
+      leaseMs: 5_000,
+    });
+    expect(first.acquired).toBe(true);
+
+    const replacement = await coordinator.acquireCacheFill({
+      ownerToken: "owner-new",
+      now: 6_001,
+      leaseMs: 5_000,
+    });
+    expect(replacement.acquired).toBe(true);
   });
 });

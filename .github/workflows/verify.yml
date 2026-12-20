@@ -124,4 +124,4 @@ jobs:
         working-directory: cloudflare-worker
         run: |
           set -euo pipefail
-          ! grep -RInE 'node:|@cloudflare/containers|durable_objects|MediaListener' src wrangler.jsonc
+          ! grep -RInE 'node:|@cloudflare/containers|MediaListener' src wrangler.jsonc

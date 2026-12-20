@@ -14,6 +14,14 @@
     "CORS_ALLOWED_ORIGINS": "https://hj-groups-web.pages.dev",
     "STORAGE_CHAT_ID": "-1004394820141"
   },
+  "durable_objects": {
+    "bindings": [
+      { "name": "PLAYBACK_GUARD", "class_name": "PlaybackSessionGuard" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["PlaybackSessionGuard"] }
+  ],
   "r2_buckets": [
     {
       "binding": "MEDIA_CACHE",

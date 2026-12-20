@@ -1,3 +1,4 @@
+import { DurableObject } from "cloudflare:workers";
 import { disconnectMtprotoClient, resolveTelegramSourceMessage, scanTelegramChannel } from "./mtproto-channel.js";
 import {
   MEDIA_CACHE_PREFIX,
@@ -2725,7 +2726,99 @@ async function ensureMtprotoMediaCache(env, descriptor, expected, sourcePeerId, 
   const fillPromise = (async () => {
     const existing = await getValidatedCache(bucket, descriptor, expected);
     if (existing.hit) return;
-    await fillMtprotoMediaCache(env, descriptor, expected, sourcePeerId, sourceAccessHash, resolveSourceMessage);
+
+    let coordinator = null;
+    let ownerToken = "";
+    let ownsLock = false;
+    const cacheKeyHash = await sha256Hex(descriptor.key);
+    let renewalTimer = null;
+    let stopLockRenewal = false;
+    const renewCacheLock = async () => {
+      if (stopLockRenewal || !coordinator || !ownerToken) return;
+      try {
+        const renewed = await coordinator.renewCacheFill({
+          ownerToken,
+          now: Date.now(),
+          leaseMs: CACHE_FILL_LOCK_LEASE_MS,
+        });
+        if (!renewed?.renewed) {
+          logEvent("cache_fill_lock_renewal_lost", { kind: descriptor.kind, messageId: descriptor.messageId, cacheKeyHash });
+          return;
+        }
+      } catch (error) {
+        logFailure("cache_fill_lock_renewal_failed", error, { kind: descriptor.kind, messageId: descriptor.messageId });
+      }
+      if (!stopLockRenewal) renewalTimer = setTimeout(renewCacheLock, CACHE_FILL_LOCK_RENEW_MS);
+    };
+    if (env?.PLAYBACK_GUARD) {
+      const coordinatorId = env.PLAYBACK_GUARD.idFromName("cache:" + cacheKeyHash);
+      coordinator = env.PLAYBACK_GUARD.get(coordinatorId);
+      ownerToken = crypto.randomUUID();
+      const lock = await coordinator.acquireCacheFill({
+        ownerToken,
+        now: Date.now(),
+        leaseMs: CACHE_FILL_LOCK_LEASE_MS,
+      });
+      ownsLock = Boolean(lock?.acquired);
+
+      if (!ownsLock) {
+        logEvent("cache_fill_lock_wait", { kind: descriptor.kind, messageId: descriptor.messageId, cacheKeyHash });
+        // Another Worker isolate owns the source fetch. Wait for its validated R2 object
+        // rather than opening a second MTProto connection for the same media.
+        const waitUntil = Date.now() + 15_000;
+        let pollDelayMs = 500;
+        while (Date.now() < waitUntil) {
+          await new Promise((resolve) => setTimeout(resolve, pollDelayMs));
+          const current = await bucket.head(descriptor.key);
+          if (validateCacheObject(current, expected).ok) {
+            logEvent("cache_fill_wait_completed", { kind: descriptor.kind, messageId: descriptor.messageId, cacheKeyHash });
+            return;
+          }
+          pollDelayMs = Math.min(2_000, Math.round(pollDelayMs * 1.5));
+        }
+
+        const retryLock = await coordinator.acquireCacheFill({
+          ownerToken,
+          now: Date.now(),
+          leaseMs: 600_000,
+        });
+        ownsLock = Boolean(retryLock?.acquired);
+        if (!ownsLock) {
+          logEvent("cache_fill_lock_busy", { kind: descriptor.kind, messageId: descriptor.messageId, cacheKeyHash });
+          throw Object.assign(
+            new Error("Another Worker isolate is still filling this Telegram media cache."),
+            { code: "MTPROTO_R2_CACHE_FILL_IN_PROGRESS" }
+          );
+        }
+      }
+      if (ownsLock) {
+        logEvent("cache_fill_lock_acquired", { kind: descriptor.kind, messageId: descriptor.messageId, cacheKeyHash });
+        renewalTimer = setTimeout(renewCacheLock, CACHE_FILL_LOCK_RENEW_MS);
+      }
+    }
+
+    try {
+      const rechecked = await getValidatedCache(bucket, descriptor, expected);
+      if (rechecked.hit) return;
+      logEvent("telegram_origin_fetch_started", { kind: descriptor.kind, messageId: descriptor.messageId, cacheKeyHash, size: descriptor.size });
+      await fillMtprotoMediaCache(env, descriptor, expected, sourcePeerId, sourceAccessHash, resolveSourceMessage);
+      logEvent("telegram_origin_fetch_completed", { kind: descriptor.kind, messageId: descriptor.messageId, cacheKeyHash, size: descriptor.size });
+    } finally {
+      stopLockRenewal = true;
+      if (renewalTimer) clearTimeout(renewalTimer);
+      if (ownsLock && coordinator && ownerToken) {
+        await coordinator.releaseCacheFill({ ownerToken }).then((result) => {
+          if (result?.released) {
+            logEvent("cache_fill_lock_released", { kind: descriptor.kind, messageId: descriptor.messageId, cacheKeyHash });
+          }
+        }).catch((error) => {
+          logFailure("cache_fill_lock_release_failed", error, {
+            kind: descriptor.kind,
+            messageId: descriptor.messageId,
+          });
+        });
+      }
+    }
   })();
   mtprotoCacheFillPromises.set(descriptor.key, fillPromise);
 
@@ -2836,7 +2929,7 @@ export async function serveMtprotoMediaFromR2(request, env, kind, messageId, sou
     );
   } catch (error) {
     const code = String(error?.code || "");
-    const status = code === "MTPROTO_CONFIG_MISSING" || code === "MTPROTO_SESSION_NOT_AUTHORIZED" ? 503
+    const status = code === "MTPROTO_CONFIG_MISSING" || code === "MTPROTO_SESSION_NOT_AUTHORIZED" || code === "MTPROTO_R2_CACHE_FILL_IN_PROGRESS" ? 503
       : code === "TELEGRAM_SOURCE_MESSAGE_NOT_FOUND" || code === "TELEGRAM_SOURCE_MEDIA_NOT_FOUND" ? 404
       : code === "TELEGRAM_SOURCE_METADATA_STALE" ? 409
       : code === "TELEGRAM_SOURCE_ACCESS_HASH_MISSING" ? 422
@@ -2858,7 +2951,9 @@ export async function serveMtprotoMediaFromR2(request, env, kind, messageId, sou
           ? "The original Telegram media changed after import. Re-scan and re-import this episode."
           : code === "TELEGRAM_SOURCE_ACCESS_HASH_MISSING"
             ? "The original channel access mapping is missing. Re-scan and re-import this episode."
-            : "Telegram source media could not be safely cached. Retry after checking the source and R2 availability.";
+            : code === "MTPROTO_R2_CACHE_FILL_IN_PROGRESS"
+              ? "Another Worker instance is already filling this media cache. Retry in a few seconds."
+              : "Telegram source media could not be safely cached. Retry after checking the source and R2 availability.";
     return mediaError(status, code || "MTPROTO_R2_CACHE_FILL_FAILED", origin, env, detail);
   }
 
@@ -3077,6 +3172,24 @@ async function handleMedia(
   const legacySource = String(mediaUrl.searchParams.get("source") || "").trim();
   if (legacySource || (requestedSourcePeerId && !/^-100\d+$/.test(requestedSourcePeerId))) {
     return mediaError(400, "INVALID_TELEGRAM_SOURCE_PEER_ID", origin, env);
+  }
+
+  const listenerId = String(mediaUrl.searchParams.get("listener_id") || "").trim().slice(0, 256);
+  if (listenerId && env?.PLAYBACK_GUARD) {
+    try {
+      const guard = await getPlaybackGuard(env, request);
+      const deviceHash = await playbackDeviceHash(listenerId, request.headers.get("user-agent") || "");
+      const limit = PLAYBACK_MEDIA_REQUEST_LIMITS[kind] || PLAYBACK_MEDIA_REQUEST_LIMITS.audio;
+      const rate = await guard.recordMediaRequest(deviceHash, kind, Date.now(), limit);
+      if (rate.cooldownUntil > Date.now()) {
+        const retryAfter = Math.max(1, Math.ceil((rate.cooldownUntil - Date.now()) / 1000));
+        logEvent("playback_device_media_cooldown", { kind, messageId: parsedMessageId, requestCount: rate.requests, limit });
+        return playbackGuardResponse({ error: "DEVICE_COOLDOWN", retryAfter, limit }, 429, origin, env, retryAfter);
+      }
+    } catch (error) {
+      logFailure("playback_media_rate_guard_unavailable", error, { kind, messageId: parsedMessageId });
+      // Do not interrupt otherwise-authorized media when the optional abuse guard is unavailable.
+    }
   }
 
   const access = await inspectMediaAccess(
@@ -3469,37 +3582,412 @@ async function handleMediaTicket(
   }
 }
 
-function listenerResponse(
-  request,
-  env,
-  name
-) {
+const PLAYBACK_SESSION_LIMIT = 5;
+const PLAYBACK_SESSION_IDLE_TTL_MS = 120_000;
+const PLAYBACK_SESSION_IDLE_EVICT_MS = 100_000;
+const PLAYBACK_ABUSE_WINDOW_MS = 60_000;
+const PLAYBACK_ABUSE_FAILURE_LIMIT = 5;
+const PLAYBACK_START_BURST_LIMIT = 15;
+const PLAYBACK_MEDIA_REQUEST_LIMITS = Object.freeze({ audio: 180, video: 180, document: 360 });
+const PLAYBACK_COOLDOWN_MS = 60_000;
+const CACHE_FILL_LOCK_LEASE_MS = 600_000;
+const CACHE_FILL_LOCK_RENEW_MS = 120_000;
+
+function playbackGuardResponse(payload, status, origin, env, retryAfter = 0) {
   const headers = new Headers({
-    "Content-Type":
-      "application/json; charset=utf-8",
+    "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
   });
-  applyCors(
-    headers,
-    request.headers.get("origin") || "",
-    env
-  );
+  applyCors(headers, origin, env);
+  if (retryAfter > 0) headers.set("Retry-After", String(retryAfter));
+  return new Response(JSON.stringify(payload), { status, headers });
+}
 
-  logEvent("listener_compat", {
-    action: name,
-  });
+async function getPlaybackGuard(env, request) {
+  const ip = String(request.headers.get("cf-connecting-ip") || "").trim();
+  if (!ip || !env?.PLAYBACK_GUARD) {
+    throw Object.assign(new Error("Playback guard binding or client IP is unavailable."), {
+      code: "PLAYBACK_GUARD_UNAVAILABLE",
+    });
+  }
+  const ipHash = await sha256Hex(ip);
+  const id = env.PLAYBACK_GUARD.idFromName("ip:" + ipHash);
+  return env.PLAYBACK_GUARD.get(id);
+}
 
+async function playbackDeviceHash(listenerId, userAgent) {
+  return sha256Hex(String(listenerId) + "|" + String(userAgent || ""));
+}
+
+async function listenerResponse(request, env, name) {
+  const origin = request.headers.get("origin") || "";
   if (request.method === "HEAD") {
-    return new Response(null, {
-      status: 200,
-      headers,
+    const headers = new Headers({ "Cache-Control": "no-store" });
+    applyCors(headers, origin, env);
+    return new Response(null, { status: 200, headers });
+  }
+  if (request.method !== "POST") {
+    return playbackGuardResponse({ error: "METHOD_NOT_ALLOWED" }, 405, origin, env);
+  }
+
+  const url = new URL(request.url);
+  const kind = String(url.searchParams.get("kind") || "").trim().toLowerCase();
+  const messageId = parseMessageId(url.searchParams.get("messageId"));
+  const sessionId = String(url.searchParams.get("sessionId") || "").trim();
+  const listenerId = String(url.searchParams.get("listenerId") || "").trim().slice(0, 256);
+  const ticket = String(url.searchParams.get("ticket") || "").trim();
+  const sourcePeerId = String(url.searchParams.get("source_peer_id") || "").trim();
+  const userAgent = String(request.headers.get("user-agent") || "");
+
+  if (!["audio", "video", "document"].includes(kind) || !messageId ||
+      (sourcePeerId && !/^-100\d+$/.test(sourcePeerId))) {
+    return playbackGuardResponse({ error: "INVALID_PLAYBACK_SESSION" }, 400, origin, env);
+  }
+
+  let ticketUser = null;
+  if (name === "start" && ticket) {
+    ticketUser = await verifyMediaTicket(env, ticket, kind, messageId, userAgent, sourcePeerId);
+    if (!ticketUser) {
+      if (listenerId) {
+        try {
+          const guard = await getPlaybackGuard(env, request);
+          const deviceHash = await playbackDeviceHash(listenerId, userAgent);
+          const failure = await guard.recordFailure(deviceHash, Date.now());
+          if (failure.cooldownUntil > Date.now()) {
+            const retryAfter = Math.max(1, Math.ceil((failure.cooldownUntil - Date.now()) / 1000));
+            return playbackGuardResponse({ error: "DEVICE_COOLDOWN", retryAfter }, 429, origin, env, retryAfter);
+          }
+        } catch (error) {
+          logFailure("playback_guard_failure", error, { action: name });
+        }
+      }
+      return playbackGuardResponse({ error: "INVALID_MEDIA_TICKET" }, 401, origin, env);
+    }
+  }
+
+  const effectiveListenerId = listenerId || (ticketUser?.userId ? "account:" + ticketUser.userId : "");
+  if (!effectiveListenerId) {
+    return playbackGuardResponse({ error: "PLAYBACK_DEVICE_ID_REQUIRED" }, 400, origin, env);
+  }
+
+  try {
+    const guard = await getPlaybackGuard(env, request);
+    const deviceHash = await playbackDeviceHash(effectiveListenerId, userAgent);
+    const now = Date.now();
+
+    if (name === "start") {
+      const result = await guard.startSession({
+        sessionId: crypto.randomUUID(),
+        deviceHash,
+        kind,
+        messageId,
+        now,
+        maxSessions: PLAYBACK_SESSION_LIMIT,
+        idleTtlMs: PLAYBACK_SESSION_IDLE_TTL_MS,
+      });
+      if (!result.ok) {
+        const retryAfter = Math.max(1, Math.ceil((Number(result.retryAfterMs) || PLAYBACK_SESSION_IDLE_TTL_MS) / 1000));
+        return playbackGuardResponse(
+          { error: result.error || "ACTIVE_SESSION_LIMIT", activeSessions: result.activeSessions, maxSessions: PLAYBACK_SESSION_LIMIT, retryAfter },
+          429, origin, env, retryAfter
+        );
+      }
+      logEvent("playback_session_started", { kind, messageId, activeSessions: result.activeSessions });
+      return playbackGuardResponse({
+        ok: true,
+        sessionId: result.sessionId,
+        activeSessions: result.activeSessions,
+        maxSessions: PLAYBACK_SESSION_LIMIT,
+        idleTtlMs: PLAYBACK_SESSION_IDLE_TTL_MS,
+      }, 200, origin, env);
+    }
+
+    if (!sessionId || sessionId.length > 128) {
+      return playbackGuardResponse({ error: "INVALID_PLAYBACK_SESSION" }, 400, origin, env);
+    }
+
+    if (name === "heartbeat") {
+      const cooldown = await guard.checkCooldown(deviceHash, now);
+      if (cooldown.cooldownUntil > now) {
+        const retryAfter = Math.max(1, Math.ceil((cooldown.cooldownUntil - now) / 1000));
+        return playbackGuardResponse({ error: "DEVICE_COOLDOWN", retryAfter }, 429, origin, env, retryAfter);
+      }
+      const result = await guard.heartbeat({ sessionId, deviceHash, now, idleTtlMs: PLAYBACK_SESSION_IDLE_TTL_MS });
+      if (!result.ok) {
+        const failure = await guard.recordFailure(deviceHash, now);
+        if (failure.cooldownUntil > now) {
+          const retryAfter = Math.max(1, Math.ceil((failure.cooldownUntil - now) / 1000));
+          return playbackGuardResponse({ error: "DEVICE_COOLDOWN", retryAfter }, 429, origin, env, retryAfter);
+        }
+        return playbackGuardResponse({ error: "PLAYBACK_SESSION_EXPIRED" }, 410, origin, env);
+      }
+      return playbackGuardResponse({ ok: true, activeSessions: result.activeSessions }, 200, origin, env);
+    }
+
+    if (name === "end") {
+      const result = await guard.endSession({ sessionId, deviceHash });
+      return playbackGuardResponse({ ok: true, released: result.released }, 200, origin, env);
+    }
+
+    return playbackGuardResponse({ error: "NOT_FOUND" }, 404, origin, env);
+  } catch (error) {
+    logFailure("playback_guard_failure", error, { action: name });
+    return playbackGuardResponse({ error: "PLAYBACK_GUARD_UNAVAILABLE" }, 503, origin, env, 5);
+  }
+}
+
+export class PlaybackSessionGuard extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    ctx.blockConcurrencyWhile(async () => {
+      ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS playback_sessions (
+          session_id TEXT PRIMARY KEY,
+          device_hash TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          message_id INTEGER NOT NULL,
+          created_at INTEGER NOT NULL,
+          last_seen_at INTEGER NOT NULL,
+          expires_at INTEGER NOT NULL
+        )
+      `);
+      ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS playback_sessions_expiry_idx ON playback_sessions(expires_at)");
+      ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS playback_cache_fill_lock (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          owner_token TEXT NOT NULL,
+          expires_at INTEGER NOT NULL
+        )
+      `);
+      ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS playback_device_abuse (
+          device_hash TEXT PRIMARY KEY,
+          window_started_at INTEGER NOT NULL,
+          failure_count INTEGER NOT NULL,
+          cooldown_until INTEGER NOT NULL
+        )
+      `);
+      ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS playback_device_start_rate (
+          device_hash TEXT PRIMARY KEY,
+          window_started_at INTEGER NOT NULL,
+          start_count INTEGER NOT NULL,
+          cooldown_until INTEGER NOT NULL
+        )
+      `);
+      ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS playback_device_media_rate (
+          device_hash TEXT PRIMARY KEY,
+          window_started_at INTEGER NOT NULL,
+          request_count INTEGER NOT NULL,
+          cooldown_until INTEGER NOT NULL
+        )
+      `);
     });
   }
 
-  return new Response(
-    JSON.stringify({ ok: true }),
-    { status: 200, headers }
-  );
+  async checkCooldown(deviceHash, now = Date.now()) {
+    const failureRows = this.ctx.storage.sql.exec(
+      "SELECT cooldown_until FROM playback_device_abuse WHERE device_hash = ? LIMIT 1",
+      deviceHash
+    ).toArray();
+    const startRows = this.ctx.storage.sql.exec(
+      "SELECT cooldown_until FROM playback_device_start_rate WHERE device_hash = ? LIMIT 1",
+      deviceHash
+    ).toArray();
+    const mediaRows = this.ctx.storage.sql.exec(
+      "SELECT cooldown_until FROM playback_device_media_rate WHERE device_hash = ? LIMIT 1",
+      deviceHash
+    ).toArray();
+    return {
+      cooldownUntil: Math.max(
+        Number(failureRows[0]?.cooldown_until || 0),
+        Number(startRows[0]?.cooldown_until || 0),
+        Number(mediaRows[0]?.cooldown_until || 0)
+      ),
+    };
+  }
+
+  async recordFailure(deviceHash, now = Date.now()) {
+    const rows = this.ctx.storage.sql.exec(
+      "SELECT window_started_at, failure_count, cooldown_until FROM playback_device_abuse WHERE device_hash = ? LIMIT 1",
+      deviceHash
+    ).toArray();
+    const previous = rows[0] || null;
+    const existingCooldown = Number(previous?.cooldown_until || 0);
+    if (existingCooldown > now) return { cooldownUntil: existingCooldown, failures: Number(previous?.failure_count || 0) };
+
+    let windowStartedAt = Number(previous?.window_started_at || 0);
+    let failures = Number(previous?.failure_count || 0);
+    if (!windowStartedAt || now - windowStartedAt > PLAYBACK_ABUSE_WINDOW_MS) {
+      windowStartedAt = now;
+      failures = 0;
+    }
+    failures += 1;
+    const cooldownUntil = failures >= PLAYBACK_ABUSE_FAILURE_LIMIT ? now + PLAYBACK_COOLDOWN_MS : 0;
+    this.ctx.storage.sql.exec(
+      `INSERT INTO playback_device_abuse (device_hash, window_started_at, failure_count, cooldown_until)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(device_hash) DO UPDATE SET
+         window_started_at = excluded.window_started_at,
+         failure_count = excluded.failure_count,
+         cooldown_until = excluded.cooldown_until`,
+      deviceHash, windowStartedAt, failures, cooldownUntil
+    );
+    return { cooldownUntil, failures };
+  }
+
+  async recordStartAttempt(deviceHash, now = Date.now()) {
+    const rows = this.ctx.storage.sql.exec(
+      "SELECT window_started_at, start_count, cooldown_until FROM playback_device_start_rate WHERE device_hash = ? LIMIT 1",
+      deviceHash
+    ).toArray();
+    const previous = rows[0] || null;
+    const existingCooldown = Number(previous?.cooldown_until || 0);
+    if (existingCooldown > now) return { cooldownUntil: existingCooldown, starts: Number(previous?.start_count || 0) };
+
+    let windowStartedAt = Number(previous?.window_started_at || 0);
+    let starts = Number(previous?.start_count || 0);
+    if (!windowStartedAt || now - windowStartedAt > PLAYBACK_ABUSE_WINDOW_MS) {
+      windowStartedAt = now;
+      starts = 0;
+    }
+    starts += 1;
+    const cooldownUntil = starts >= PLAYBACK_START_BURST_LIMIT ? now + PLAYBACK_COOLDOWN_MS : 0;
+    this.ctx.storage.sql.exec(
+      `INSERT INTO playback_device_start_rate (device_hash, window_started_at, start_count, cooldown_until)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(device_hash) DO UPDATE SET
+         window_started_at = excluded.window_started_at,
+         start_count = excluded.start_count,
+         cooldown_until = excluded.cooldown_until`,
+      deviceHash, windowStartedAt, starts, cooldownUntil
+    );
+    return { cooldownUntil, starts };
+  }
+
+  async recordMediaRequest(deviceHash, kind, now = Date.now(), limit = PLAYBACK_MEDIA_REQUEST_LIMITS[kind] || 180) {
+    const cooldown = await this.checkCooldown(deviceHash, now);
+    if (cooldown.cooldownUntil > now) {
+      return { cooldownUntil: cooldown.cooldownUntil, requests: 0 };
+    }
+    const rows = this.ctx.storage.sql.exec(
+      "SELECT window_started_at, request_count, cooldown_until FROM playback_device_media_rate WHERE device_hash = ? LIMIT 1",
+      deviceHash
+    ).toArray();
+    const previous = rows[0] || null;
+    let windowStartedAt = Number(previous?.window_started_at || 0);
+    let requests = Number(previous?.request_count || 0);
+    if (!windowStartedAt || now - windowStartedAt >= PLAYBACK_ABUSE_WINDOW_MS) {
+      windowStartedAt = now;
+      requests = 0;
+    }
+    requests += 1;
+    const cooldownUntil = requests > limit ? now + PLAYBACK_COOLDOWN_MS : 0;
+    this.ctx.storage.sql.exec(
+      `INSERT INTO playback_device_media_rate (device_hash, window_started_at, request_count, cooldown_until)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(device_hash) DO UPDATE SET
+         window_started_at = excluded.window_started_at,
+         request_count = excluded.request_count,
+         cooldown_until = excluded.cooldown_until`,
+      deviceHash, windowStartedAt, requests, cooldownUntil
+    );
+    return { cooldownUntil, requests };
+  }
+
+  async startSession({ sessionId, deviceHash, kind, messageId, now = Date.now(), maxSessions = PLAYBACK_SESSION_LIMIT, idleTtlMs = PLAYBACK_SESSION_IDLE_TTL_MS }) {
+    const cooldown = await this.checkCooldown(deviceHash, now);
+    if (cooldown.cooldownUntil > now) {
+      return { ok: false, error: "DEVICE_COOLDOWN", retryAfterMs: cooldown.cooldownUntil - now };
+    }
+    const burst = await this.recordStartAttempt(deviceHash, now);
+    if (burst.cooldownUntil > now) {
+      return { ok: false, error: "DEVICE_COOLDOWN", retryAfterMs: burst.cooldownUntil - now };
+    }
+
+    this.ctx.storage.sql.exec("DELETE FROM playback_sessions WHERE expires_at <= ?", now);
+    // One active slot per browser/device identity; restarting playback replaces its old lease.
+    this.ctx.storage.sql.exec("DELETE FROM playback_sessions WHERE device_hash = ?", deviceHash);
+
+    const oldestIdle = this.ctx.storage.sql.exec(
+      "SELECT session_id FROM playback_sessions WHERE expires_at > ? AND last_seen_at <= ? ORDER BY last_seen_at ASC LIMIT 1",
+      now,
+      now - PLAYBACK_SESSION_IDLE_EVICT_MS
+    ).toArray()[0];
+    if (oldestIdle) {
+      this.ctx.storage.sql.exec("DELETE FROM playback_sessions WHERE session_id = ?", String(oldestIdle.session_id));
+    }
+
+    const count = Number(this.ctx.storage.sql.exec("SELECT COUNT(*) AS count FROM playback_sessions").toArray()[0]?.count || 0);
+    if (count >= maxSessions) {
+      return { ok: false, error: "ACTIVE_SESSION_LIMIT", activeSessions: count, retryAfterMs: idleTtlMs };
+    }
+
+    const expiresAt = now + idleTtlMs;
+    this.ctx.storage.sql.exec(
+      "INSERT INTO playback_sessions (session_id, device_hash, kind, message_id, created_at, last_seen_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      sessionId, deviceHash, kind, messageId, now, now, expiresAt
+    );
+    return { ok: true, sessionId, activeSessions: count + 1, expiresAt };
+  }
+
+  async heartbeat({ sessionId, deviceHash, now = Date.now(), idleTtlMs = PLAYBACK_SESSION_IDLE_TTL_MS }) {
+    this.ctx.storage.sql.exec("DELETE FROM playback_sessions WHERE expires_at <= ?", now);
+    this.ctx.storage.sql.exec(
+      "UPDATE playback_sessions SET last_seen_at = ?, expires_at = ? WHERE session_id = ? AND device_hash = ?",
+      now, now + idleTtlMs, sessionId, deviceHash
+    );
+    const rows = this.ctx.storage.sql.exec("SELECT changes() AS changed").toArray();
+    if (Number(rows[0]?.changed || 0) !== 1) return { ok: false, activeSessions: 0 };
+    const count = Number(this.ctx.storage.sql.exec("SELECT COUNT(*) AS count FROM playback_sessions").toArray()[0]?.count || 0);
+    return { ok: true, activeSessions: count };
+  }
+
+  async endSession({ sessionId, deviceHash }) {
+    this.ctx.storage.sql.exec(
+      "DELETE FROM playback_sessions WHERE session_id = ? AND device_hash = ?",
+      sessionId, deviceHash
+    );
+    const rows = this.ctx.storage.sql.exec("SELECT changes() AS changed").toArray();
+    return { released: Number(rows[0]?.changed || 0) === 1 };
+  }
+
+  async acquireCacheFill({ ownerToken, now = Date.now(), leaseMs = 600_000 }) {
+    this.ctx.storage.sql.exec("DELETE FROM playback_cache_fill_lock WHERE expires_at <= ?", now);
+    const existing = this.ctx.storage.sql.exec(
+      "SELECT owner_token, expires_at FROM playback_cache_fill_lock WHERE id = 1 LIMIT 1"
+    ).toArray()[0];
+    if (existing && Number(existing.expires_at) > now && String(existing.owner_token) !== String(ownerToken)) {
+      return { acquired: false, retryAfterMs: Number(existing.expires_at) - now };
+    }
+    this.ctx.storage.sql.exec(
+      `INSERT INTO playback_cache_fill_lock (id, owner_token, expires_at)
+       VALUES (1, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET owner_token = excluded.owner_token, expires_at = excluded.expires_at`,
+      ownerToken, now + leaseMs
+    );
+    return { acquired: true, expiresAt: now + leaseMs };
+  }
+
+  async renewCacheFill({ ownerToken, now = Date.now(), leaseMs = CACHE_FILL_LOCK_LEASE_MS }) {
+    this.ctx.storage.sql.exec(
+      "UPDATE playback_cache_fill_lock SET expires_at = ? WHERE id = 1 AND owner_token = ?",
+      now + leaseMs,
+      ownerToken
+    );
+    const rows = this.ctx.storage.sql.exec("SELECT changes() AS changed").toArray();
+    return { renewed: Number(rows[0]?.changed || 0) === 1, expiresAt: now + leaseMs };
+  }
+
+  async releaseCacheFill({ ownerToken }) {
+    this.ctx.storage.sql.exec(
+      "DELETE FROM playback_cache_fill_lock WHERE id = 1 AND owner_token = ?",
+      ownerToken
+    );
+    const rows = this.ctx.storage.sql.exec("SELECT changes() AS changed").toArray();
+    return { released: Number(rows[0]?.changed || 0) === 1 };
+  }
 }
 
 
@@ -4127,7 +4615,7 @@ async function handleTelegramStatus(
       botIdentity,
       botApiStreaming: true,
       r2CacheConfigured: Boolean(env?.MEDIA_CACHE),
-      durableObjectsUsed: false,
+      durableObjectsUsed: Boolean(env?.PLAYBACK_GUARD),
       mediaIndexConfigured: Boolean(
         envString(env, "SUPABASE_URL") &&
         (envString(env, "SUPABASE_SECRET_KEY") || envString(env, "SUPABASE_SERVICE_ROLE_KEY"))
@@ -4216,7 +4704,7 @@ export default {
             directTelegram: false,
             botApiStreaming: true,
             r2Cache: true,
-            durableObjectsUsed: false,
+            durableObjectsUsed: Boolean(env?.PLAYBACK_GUARD),
           },
           200,
           origin,
@@ -4257,6 +4745,21 @@ export default {
       const parts = url.pathname
         .split("/")
         .filter(Boolean);
+
+      if (
+        parts.length === 4 &&
+        parts[0] === "document" &&
+        parts[1] === "preview" &&
+        parts[2] === "message"
+      ) {
+        return mediaError(
+          501,
+          "DOCUMENT_PREVIEW_NOT_CONFIGURED",
+          origin,
+          env,
+          "A protected PDF/EPUB preview derivative has not been configured. Unlock the full book to continue; the original Telegram document is not exposed as a free preview."
+        );
+      }
 
       if (
         parts.length === 4 &&
