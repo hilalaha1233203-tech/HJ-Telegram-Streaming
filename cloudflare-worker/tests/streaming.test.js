@@ -1955,6 +1955,32 @@ describe("Cross-isolate cache fill coordination", () => {
     expect(nextOwner.acquired).toBe(true);
   });
 
+  it("renews a long-running cache-fill lease before another isolate can take ownership", async () => {
+    const coordinatorName = "cache-lock-renew-test-" + crypto.randomUUID();
+    const coordinator = env.PLAYBACK_GUARD.get(env.PLAYBACK_GUARD.idFromName(coordinatorName));
+
+    const first = await coordinator.acquireCacheFill({
+      ownerToken: "long-owner",
+      now: 1_000,
+      leaseMs: 5_000,
+    });
+    expect(first.acquired).toBe(true);
+
+    const renewed = await coordinator.renewCacheFill({
+      ownerToken: "long-owner",
+      now: 4_000,
+      leaseMs: 5_000,
+    });
+    expect(renewed).toMatchObject({ renewed: true, expiresAt: 9_000 });
+
+    const blocked = await coordinator.acquireCacheFill({
+      ownerToken: "second-owner",
+      now: 7_000,
+      leaseMs: 5_000,
+    });
+    expect(blocked.acquired).toBe(false);
+  });
+
   it("reclaims a cache-fill lock after its lease expires", async () => {
     const coordinatorName = "cache-lock-expiry-test-" + crypto.randomUUID();
     const coordinator = env.PLAYBACK_GUARD.get(env.PLAYBACK_GUARD.idFromName(coordinatorName));
