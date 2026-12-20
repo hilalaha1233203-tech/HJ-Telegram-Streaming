@@ -4304,6 +4304,7 @@ export class PlaybackSessionGuard extends DurableObject {
     const token = String(leaseId || "");
     const bytes = Number(size);
     if (!cacheKey || !token || !Number.isSafeInteger(bytes) || bytes < 0) return { ok: false, error: "INVALID_CACHE_LEASE" };
+    this.ctx.storage.sql.exec("DELETE FROM r2_cache_stream_leases WHERE expires_at <= ?", now);
     this.ctx.storage.sql.exec(
       "UPDATE r2_cache_objects SET evicting = 0, evicting_until = 0 WHERE cache_key = ? AND evicting = 1 AND evicting_until <= ?",
       cacheKey, now
