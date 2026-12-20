@@ -808,15 +808,17 @@ describe("Phase 3 channel-pinned playback guard", () => {
     expect(state.calls.getFile).toBe(0);
   });
 
-  it("keeps listener endpoints compatible without state or Durable Objects", async () => {
-    for (const name of ["start", "heartbeat", "end"]) {
-      const response = await request("/listener/" + name, {
-        method: "POST",
-        headers: { Origin: ORIGIN },
-      });
-      expect(response.status).toBe(200);
-      await expect(response.json()).resolves.toEqual({ ok: true });
-    }
+  it("requires a device identity before allocating a playback session", async () => {
+    const response = await request("/listener/start?kind=audio&messageId=101", {
+      method: "POST",
+      headers: {
+        Origin: ORIGIN,
+        "CF-Connecting-IP": "198.51.100.212",
+        "User-Agent": "HJ test browser",
+      },
+    });
+    expect(response.status).toBe(400);
+    await expect(response.json()).resolves.toMatchObject({ error: "PLAYBACK_DEVICE_ID_REQUIRED" });
   });
 
   it("preserves ticket expiry, user binding, user-agent binding and protected access", async () => {
