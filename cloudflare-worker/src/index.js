@@ -3523,7 +3523,7 @@ async function listenerResponse(request, env, name) {
   const userAgent = String(request.headers.get("user-agent") || "");
 
   if (!["audio", "video", "document"].includes(kind) || !messageId ||
-      (sourcePeerId && !/^-100\\d+$/.test(sourcePeerId))) {
+      (sourcePeerId && !/^-100\d+$/.test(sourcePeerId))) {
     return playbackGuardResponse({ error: "INVALID_PLAYBACK_SESSION" }, 400, origin, env);
   }
 
