@@ -2766,13 +2766,15 @@ async function ensureMtprotoMediaCache(env, descriptor, expected, sourcePeerId, 
         // Another Worker isolate owns the source fetch. Wait for its validated R2 object
         // rather than opening a second MTProto connection for the same media.
         const waitUntil = Date.now() + 15_000;
+        let pollDelayMs = 500;
         while (Date.now() < waitUntil) {
-          await new Promise((resolve) => setTimeout(resolve, 250));
+          await new Promise((resolve) => setTimeout(resolve, pollDelayMs));
           const current = await bucket.head(descriptor.key);
           if (validateCacheObject(current, expected).ok) {
             logEvent("cache_fill_wait_completed", { kind: descriptor.kind, messageId: descriptor.messageId, cacheKeyHash });
             return;
           }
+          pollDelayMs = Math.min(2_000, Math.round(pollDelayMs * 1.5));
         }
 
         const retryLock = await coordinator.acquireCacheFill({
