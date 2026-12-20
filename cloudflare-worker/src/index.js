@@ -2409,9 +2409,6 @@ async function ensureChunkCached(
     );
   }
 
-  await enforceR2CacheLimit(env, bucket).catch((error) => {
-    logFailure("r2_lru_enforcement_failed", error, { phase: "chunk-cache" });
-  });
   return {
     hit: false,
     expected,
@@ -2425,7 +2422,8 @@ async function streamChunkPlan(
   descriptor,
   totalSize,
   range,
-  origin
+  origin,
+  streamLeases = new Map()
 ) {
   const bucket = cacheBucket(env);
   const controllerStream = new ReadableStream({
@@ -2450,6 +2448,11 @@ async function streamChunkPlan(
           );
 
           if (!object?.body) {
+            const missingLease = streamLeases.get(chunkDescriptor.key);
+            if (missingLease) {
+              await missingLease.coordinator.releaseCacheStream({ leaseId: missingLease.leaseId }).catch(() => {});
+              streamLeases.delete(chunkDescriptor.key);
+            }
             throw new Error(
               "R2 chunk body became unavailable after validation."
             );
@@ -2463,7 +2466,9 @@ async function streamChunkPlan(
             rangeLength: entry.length,
           });
 
-          const reader = object.body.getReader();
+          const lease = streamLeases.get(chunkDescriptor.key) || null;
+          streamLeases.delete(chunkDescriptor.key);
+          const reader = leasedR2Body(object.body, lease).getReader();
           try {
             while (true) {
               const result = await reader.read();
@@ -2477,8 +2482,16 @@ async function streamChunkPlan(
           }
         }
 
+        for (const lease of streamLeases.values()) {
+          await lease.coordinator.releaseCacheStream({ leaseId: lease.leaseId }).catch(() => {});
+        }
+        streamLeases.clear();
         controller.close();
       } catch (error) {
+        for (const lease of streamLeases.values()) {
+          await lease.coordinator.releaseCacheStream({ leaseId: lease.leaseId }).catch(() => {});
+        }
+        streamLeases.clear();
         logFailure("failure", error, {
           phase: "chunk-stream",
           kind: descriptor.kind,
@@ -2690,6 +2703,16 @@ async function handleChunkedMedia(
     }
   }
 
+  const streamLeases = new Map();
+  for (const planEntry of planEntries) {
+    const chunkDescriptor = planEntry.chunkDescriptor;
+    const lease = await acquireR2StreamLease(env, chunkDescriptor, chunkDescriptor.size);
+    if (lease) streamLeases.set(chunkDescriptor.key, lease);
+  }
+  await enforceR2CacheLimit(env, cacheBucket(env)).catch((error) => {
+    logFailure("r2_lru_enforcement_failed", error, { phase: "chunk-stream" });
+  });
+
   const first = descriptors[0];
   const aggregateVersion = await sha256Hex(
     descriptors
@@ -2724,7 +2747,8 @@ async function handleChunkedMedia(
     responseDescriptor,
     chunkInfo.totalSize,
     chunkRange,
-    origin
+    origin,
+    streamLeases
   );
 }
 
