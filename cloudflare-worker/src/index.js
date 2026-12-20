@@ -4647,6 +4647,21 @@ export default {
 
       if (
         parts.length === 4 &&
+        parts[0] === "document" &&
+        parts[1] === "preview" &&
+        parts[2] === "message"
+      ) {
+        return mediaError(
+          501,
+          "DOCUMENT_PREVIEW_NOT_CONFIGURED",
+          origin,
+          env,
+          "A protected PDF/EPUB preview derivative has not been configured. Unlock the full book to continue; the original Telegram document is not exposed as a free preview."
+        );
+      }
+
+      if (
+        parts.length === 4 &&
         parts[0] === "media-ticket" &&
         parts[2] === "message"
       ) {
