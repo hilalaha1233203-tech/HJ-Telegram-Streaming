@@ -3157,7 +3157,9 @@ export async function serveMtprotoMediaFromR2(request, env, kind, messageId, sou
     return new Response(null, { status: range.partial ? 206 : 200, headers });
   }
 
+  const requestId = crypto.randomUUID();
   logEvent("mtproto_cold_cache_direct_stream", {
+    requestId,
     kind,
     messageId,
     sourcePeerId,
@@ -3175,7 +3177,8 @@ export async function serveMtprotoMediaFromR2(request, env, kind, messageId, sou
     String(policyRow?.telegram_source_access_hash || ""),
     origin,
     policyRow,
-    resolveSourceMessage
+    resolveSourceMessage,
+    requestId
   );
 }
 
@@ -3209,7 +3212,7 @@ async function streamSourcePinnedMedia(request, env, kind, messageId, sourcePeer
   );
 }
 
-async function streamSourcePinnedMediaDirect(request, env, kind, messageId, sourcePeerId, sourceAccessHash, origin, policyRow = null, resolveSourceMessage = resolveTelegramSourceMessage) {
+async function streamSourcePinnedMediaDirect(request, env, kind, messageId, sourcePeerId, sourceAccessHash, origin, policyRow = null, resolveSourceMessage = resolveTelegramSourceMessage, requestId = crypto.randomUUID()) {
   if (!/^-?\d+$/.test(String(sourceAccessHash || "")) || String(sourceAccessHash) === "0") {
     return mediaError(422, "TELEGRAM_SOURCE_ACCESS_HASH_MISSING", origin, env, "The original channel access mapping is missing. Re-scan and re-import this item before playback.");
   }
@@ -3223,7 +3226,7 @@ async function streamSourcePinnedMediaDirect(request, env, kind, messageId, sour
       messageId,
     });
   } catch (error) {
-    logFailure("mtproto_direct_source_lookup_failed", error, { kind, messageId, sourcePeerId });
+    logFailure("mtproto_direct_source_lookup_failed", error, { requestId, kind, messageId, sourcePeerId });
     const code = String(error?.code || "");
     const status = code === "MTPROTO_CONFIG_MISSING" || code === "MTPROTO_SESSION_NOT_AUTHORIZED" ? 503
       : code === "TELEGRAM_SOURCE_PEER_MISMATCH" ? 403
@@ -3308,11 +3311,21 @@ async function streamSourcePinnedMediaDirect(request, env, kind, messageId, sour
     });
     if (range.partial) headers.set("Content-Range", "bytes " + range.start + "-" + range.end + "/" + fileSize);
     applyCors(headers, origin, env);
+    headers.set("X-HJ-Request-ID", requestId);
+    headers.set("Server-Timing", 'hj;desc="' + requestId + '"');
+    headers.set("Timing-Allow-Origin", origin || "*");
+    const exposedHeaders = String(headers.get("Access-Control-Expose-Headers") || "")
+      .split(",").map((value) => value.trim()).filter(Boolean);
+    for (const name of ["X-HJ-Request-ID", "Server-Timing"]) {
+      if (!exposedHeaders.some((value) => value.toLowerCase() === name.toLowerCase())) exposedHeaders.push(name);
+    }
+    headers.set("Access-Control-Expose-Headers", exposedHeaders.join(", "));
 
     const status = range.partial ? 206 : 200;
     if (request.method === "HEAD") return new Response(null, { status, headers });
 
     logEvent("mtproto_direct_stream_started", {
+      requestId,
       kind,
       messageId,
       sourcePeerId,
@@ -3328,7 +3341,8 @@ async function streamSourcePinnedMediaDirect(request, env, kind, messageId, sour
     try {
       const download = await resolved.client.iterDownload(resolved.message, { offset: alignedOffset });
       iterator = download[Symbol.asyncIterator]();
-    } catch {
+    } catch (error) {
+      logFailure("mtproto_direct_stream_start_failed", error, { requestId, kind, messageId, sourcePeerId, rangeStart: range.start, rangeLength: range.length });
       return mediaError(502, "TELEGRAM_SOURCE_DOWNLOAD_START_FAILED", origin, env);
     }
 
@@ -3340,8 +3354,10 @@ async function streamSourcePinnedMediaDirect(request, env, kind, messageId, sour
           while (remaining > 0) {
             const next = await iterator.next();
             if (next.done) {
+              const error = new Error("Telegram source ended before the requested media range was complete.");
+              logFailure("mtproto_direct_stream_failed", error, { requestId, kind, messageId, sourcePeerId, rangeStart: range.start, rangeLength: range.length });
               await releaseClient();
-              controller.error(new Error("Telegram source ended before the requested media range was complete."));
+              controller.error(error);
               return;
             }
             let chunk = next.value instanceof Uint8Array ? next.value : new Uint8Array(next.value);
@@ -3361,6 +3377,7 @@ async function streamSourcePinnedMediaDirect(request, env, kind, messageId, sour
             if (remaining === 0) {
               try { await iterator.return?.(); } catch {}
               logEvent("mtproto_direct_stream_completed", {
+                requestId,
                 kind,
                 messageId,
                 sourcePeerId,
@@ -3376,6 +3393,7 @@ async function streamSourcePinnedMediaDirect(request, env, kind, messageId, sour
           controller.close();
         } catch (error) {
           logFailure("mtproto_direct_stream_failed", error, {
+            requestId,
             kind,
             messageId,
             sourcePeerId,
