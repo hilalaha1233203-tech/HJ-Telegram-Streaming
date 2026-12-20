@@ -3157,55 +3157,25 @@ export async function serveMtprotoMediaFromR2(request, env, kind, messageId, sou
     return new Response(null, { status: range.partial ? 206 : 200, headers });
   }
 
-  try {
-    await ensureMtprotoMediaCache(
-      env,
-      descriptor,
-      expected,
-      sourcePeerId,
-      String(policyRow?.telegram_source_access_hash || ""),
-      resolveSourceMessage
-    );
-  } catch (error) {
-    const code = String(error?.code || "");
-    const status = code === "MTPROTO_CONFIG_MISSING" || code === "MTPROTO_SESSION_NOT_AUTHORIZED" || code === "MTPROTO_R2_CACHE_FILL_IN_PROGRESS" ? 503
-      : code === "TELEGRAM_SOURCE_MESSAGE_NOT_FOUND" || code === "TELEGRAM_SOURCE_MEDIA_NOT_FOUND" ? 404
-      : code === "TELEGRAM_SOURCE_METADATA_STALE" ? 409
-      : code === "TELEGRAM_SOURCE_ACCESS_HASH_MISSING" ? 422
-      : code === "TELEGRAM_SOURCE_SIZE_MISMATCH" ? 422
-      : code === "MTPROTO_R2_SINGLE_PUT_LIMIT" ? 413
-      : 502;
-    logEvent("failure", {
-      phase: "mtproto-r2-cache-fill",
-      kind,
-      messageId,
-      code: code || "MTPROTO_R2_CACHE_FILL_FAILED",
-      errorName: String(error?.name || "Error").slice(0, 40),
-    });
-    const detail = code === "MTPROTO_CONFIG_MISSING"
-      ? "Telegram MTProto credentials and authorized session are not configured."
-      : code === "MTPROTO_SESSION_NOT_AUTHORIZED"
-        ? "The saved Telegram MTProto session is not authorized."
-        : code === "TELEGRAM_SOURCE_METADATA_STALE"
-          ? "The original Telegram media changed after import. Re-scan and re-import this episode."
-          : code === "TELEGRAM_SOURCE_ACCESS_HASH_MISSING"
-            ? "The original channel access mapping is missing. Re-scan and re-import this episode."
-            : code === "MTPROTO_R2_CACHE_FILL_IN_PROGRESS"
-              ? "Another Worker instance is already filling this media cache. Retry in a few seconds."
-              : "Telegram source media could not be safely cached. Retry after checking the source and R2 availability.";
-    return mediaError(status, code || "MTPROTO_R2_CACHE_FILL_FAILED", origin, env, detail);
-  }
-
-  await enforceR2CacheLimit(env, bucket, { key: descriptor.key, size: descriptor.size }).catch((error) => {
-    logFailure("r2_lru_enforcement_failed", error, { phase: "mtproto-cache" });
+  logEvent("mtproto_cold_cache_direct_stream", {
+    kind,
+    messageId,
+    sourcePeerId,
+    size: descriptor.size,
+    rangeStart: range.start,
+    rangeLength: range.length,
+    cacheState: cached.hit ? "cache-object-unavailable" : "miss",
   });
-  const finalCache = await getValidatedCache(bucket, descriptor, expected).catch(() => ({ hit: false }));
-  if (!finalCache.hit) return mediaError(502, "MTPROTO_R2_CACHE_WRITE_UNVERIFIED", origin, env);
-  const object = await getCachedBody(bucket, descriptor.key, range);
-  if (!object?.body) return mediaError(502, "MTPROTO_R2_CACHE_READ_FAILED", origin, env);
-
-  return await r2ObjectResponse(
-    object, range, descriptor, descriptor.size, origin, env, false, "r2-cache", descriptor.filename
+  return streamSourcePinnedMediaDirect(
+    request,
+    env,
+    kind,
+    messageId,
+    sourcePeerId,
+    String(policyRow?.telegram_source_access_hash || ""),
+    origin,
+    policyRow,
+    resolveSourceMessage
   );
 }
 
@@ -3234,24 +3204,26 @@ async function streamSourcePinnedMedia(request, env, kind, messageId, sourcePeer
     messageId,
     sourcePeerId,
     String(policyRow?.telegram_source_access_hash || ""),
-    origin
+    origin,
+    policyRow
   );
 }
 
-async function streamSourcePinnedMediaDirect(request, env, kind, messageId, sourcePeerId, sourceAccessHash, origin) {
+async function streamSourcePinnedMediaDirect(request, env, kind, messageId, sourcePeerId, sourceAccessHash, origin, policyRow = null, resolveSourceMessage = resolveTelegramSourceMessage) {
   if (!/^-?\d+$/.test(String(sourceAccessHash || "")) || String(sourceAccessHash) === "0") {
     return mediaError(422, "TELEGRAM_SOURCE_ACCESS_HASH_MISSING", origin, env, "The original channel access mapping is missing. Re-scan and re-import this item before playback.");
   }
 
   let resolved;
   try {
-    resolved = await resolveTelegramSourceMessage({
+    resolved = await resolveSourceMessage({
       env,
       sourcePeerId,
       sourceAccessHash,
       messageId,
     });
   } catch (error) {
+    logFailure("mtproto_direct_source_lookup_failed", error, { kind, messageId, sourcePeerId });
     const code = String(error?.code || "");
     const status = code === "MTPROTO_CONFIG_MISSING" || code === "MTPROTO_SESSION_NOT_AUTHORIZED" ? 503
       : code === "TELEGRAM_SOURCE_PEER_MISMATCH" ? 403
@@ -3276,6 +3248,10 @@ async function streamSourcePinnedMediaDirect(request, env, kind, messageId, sour
   let streamOwnsClient = false;
   try {
     if (!resolved?.message) return mediaError(404, "TELEGRAM_SOURCE_MESSAGE_NOT_FOUND", origin, env);
+    const resolvedMessageId = Number(resolved.message.id);
+    if (!Number.isSafeInteger(resolvedMessageId) || resolvedMessageId !== Number(messageId)) {
+      return mediaError(409, "TELEGRAM_SOURCE_MESSAGE_MISMATCH", origin, env);
+    }
     const document = resolved.message.media?.document || resolved.message.document || null;
     if (!document) return mediaError(404, "TELEGRAM_SOURCE_MEDIA_NOT_FOUND", origin, env);
 
@@ -3294,6 +3270,17 @@ async function streamSourcePinnedMediaDirect(request, env, kind, messageId, sour
     const fileSize = Number(resolved.message.file?.size || document.size || 0);
     if (!Number.isSafeInteger(fileSize) || fileSize <= 0) {
       return mediaError(422, "TELEGRAM_SOURCE_SIZE_INVALID", origin, env);
+    }
+    const expectedDocumentId = String(policyRow?.telegram_source_document_id || "").trim();
+    const actualDocumentId = String(document.id ?? document.documentId ?? "").trim();
+    const expectedFileSize = Number(policyRow?.telegram_source_file_size);
+    const expectedMimeType = String(policyRow?.telegram_source_mime_type || "").trim().toLowerCase();
+    if (
+      (expectedDocumentId && expectedDocumentId !== actualDocumentId) ||
+      (Number.isSafeInteger(expectedFileSize) && expectedFileSize > 0 && expectedFileSize !== fileSize) ||
+      (expectedMimeType && expectedMimeType !== mimeType.toLowerCase())
+    ) {
+      return mediaError(409, "TELEGRAM_SOURCE_METADATA_STALE", origin, env, "The original Telegram media metadata changed after import. Re-scan and re-import this episode.");
     }
     const range = parseSingleRange(request.headers.get("range"), fileSize);
     if (range.error) {
@@ -3324,6 +3311,16 @@ async function streamSourcePinnedMediaDirect(request, env, kind, messageId, sour
 
     const status = range.partial ? 206 : 200;
     if (request.method === "HEAD") return new Response(null, { status, headers });
+
+    logEvent("mtproto_direct_stream_started", {
+      kind,
+      messageId,
+      sourcePeerId,
+      size: fileSize,
+      rangeStart: range.start,
+      rangeLength: range.length,
+      streamMode: "cold-cache-direct",
+    });
 
     const alignment = 1024 * 1024;
     const alignedOffset = Math.floor(range.start / alignment) * alignment;
@@ -3363,6 +3360,13 @@ async function streamSourcePinnedMediaDirect(request, env, kind, messageId, sour
             }
             if (remaining === 0) {
               try { await iterator.return?.(); } catch {}
+              logEvent("mtproto_direct_stream_completed", {
+                kind,
+                messageId,
+                sourcePeerId,
+                rangeStart: range.start,
+                rangeLength: range.length,
+              });
               await releaseClient();
               controller.close();
             }
@@ -3371,6 +3375,13 @@ async function streamSourcePinnedMediaDirect(request, env, kind, messageId, sour
           await releaseClient();
           controller.close();
         } catch (error) {
+          logFailure("mtproto_direct_stream_failed", error, {
+            kind,
+            messageId,
+            sourcePeerId,
+            rangeStart: range.start,
+            rangeLength: range.length,
+          });
           await releaseClient();
           controller.error(error);
         }
