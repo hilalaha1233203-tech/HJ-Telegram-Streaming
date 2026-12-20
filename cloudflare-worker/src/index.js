@@ -1,3 +1,4 @@
+import { DurableObject } from "cloudflare:workers";
 import { disconnectMtprotoClient, resolveTelegramSourceMessage, scanTelegramChannel } from "./mtproto-channel.js";
 import {
   MEDIA_CACHE_PREFIX,
@@ -3469,37 +3470,269 @@ async function handleMediaTicket(
   }
 }
 
-function listenerResponse(
-  request,
-  env,
-  name
-) {
+const PLAYBACK_SESSION_LIMIT = 5;
+const PLAYBACK_SESSION_IDLE_TTL_MS = 60_000;
+const PLAYBACK_ABUSE_WINDOW_MS = 60_000;
+const PLAYBACK_ABUSE_FAILURE_LIMIT = 5;
+const PLAYBACK_COOLDOWN_MS = 60_000;
+
+function playbackGuardResponse(payload, status, origin, env, retryAfter = 0) {
   const headers = new Headers({
-    "Content-Type":
-      "application/json; charset=utf-8",
+    "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
   });
-  applyCors(
-    headers,
-    request.headers.get("origin") || "",
-    env
-  );
+  applyCors(headers, origin, env);
+  if (retryAfter > 0) headers.set("Retry-After", String(retryAfter));
+  return new Response(JSON.stringify(payload), { status, headers });
+}
 
-  logEvent("listener_compat", {
-    action: name,
-  });
+async function getPlaybackGuard(env, request) {
+  const ip = String(request.headers.get("cf-connecting-ip") || "").trim();
+  if (!ip || !env?.PLAYBACK_GUARD) {
+    throw Object.assign(new Error("Playback guard binding or client IP is unavailable."), {
+      code: "PLAYBACK_GUARD_UNAVAILABLE",
+    });
+  }
+  const ipHash = await sha256Hex(ip);
+  const id = env.PLAYBACK_GUARD.idFromName(ipHash);
+  return env.PLAYBACK_GUARD.get(id);
+}
 
+async function playbackDeviceHash(listenerId, userAgent) {
+  return sha256Hex(String(listenerId) + "|" + String(userAgent || ""));
+}
+
+async function listenerResponse(request, env, name) {
+  const origin = request.headers.get("origin") || "";
   if (request.method === "HEAD") {
-    return new Response(null, {
-      status: 200,
-      headers,
+    const headers = new Headers({ "Cache-Control": "no-store" });
+    applyCors(headers, origin, env);
+    return new Response(null, { status: 200, headers });
+  }
+  if (request.method !== "POST") {
+    return playbackGuardResponse({ error: "METHOD_NOT_ALLOWED" }, 405, origin, env);
+  }
+
+  const url = new URL(request.url);
+  const kind = String(url.searchParams.get("kind") || "").trim().toLowerCase();
+  const messageId = parseMessageId(url.searchParams.get("messageId"));
+  const sessionId = String(url.searchParams.get("sessionId") || "").trim();
+  const listenerId = String(url.searchParams.get("listenerId") || "").trim().slice(0, 256);
+  const ticket = String(url.searchParams.get("ticket") || "").trim();
+  const sourcePeerId = String(url.searchParams.get("source_peer_id") || "").trim();
+  const userAgent = String(request.headers.get("user-agent") || "");
+
+  if (!["audio", "video", "document"].includes(kind) || !messageId ||
+      (sourcePeerId && !/^-100\\d+$/.test(sourcePeerId))) {
+    return playbackGuardResponse({ error: "INVALID_PLAYBACK_SESSION" }, 400, origin, env);
+  }
+
+  let ticketUser = null;
+  if (name === "start" && ticket) {
+    ticketUser = await verifyMediaTicket(env, ticket, kind, messageId, userAgent, sourcePeerId);
+    if (!ticketUser) {
+      if (listenerId) {
+        try {
+          const guard = await getPlaybackGuard(env, request);
+          const deviceHash = await playbackDeviceHash(listenerId, userAgent);
+          const failure = await guard.recordFailure(deviceHash, Date.now());
+          if (failure.cooldownUntil > Date.now()) {
+            const retryAfter = Math.max(1, Math.ceil((failure.cooldownUntil - Date.now()) / 1000));
+            return playbackGuardResponse({ error: "DEVICE_COOLDOWN", retryAfter }, 429, origin, env, retryAfter);
+          }
+        } catch (error) {
+          logFailure("playback_guard_failure", error, { action: name });
+        }
+      }
+      return playbackGuardResponse({ error: "INVALID_MEDIA_TICKET" }, 401, origin, env);
+    }
+  }
+
+  const effectiveListenerId = listenerId || (ticketUser?.userId ? "account:" + ticketUser.userId : "");
+  if (!effectiveListenerId) {
+    return playbackGuardResponse({ error: "PLAYBACK_DEVICE_ID_REQUIRED" }, 400, origin, env);
+  }
+
+  try {
+    const guard = await getPlaybackGuard(env, request);
+    const deviceHash = await playbackDeviceHash(effectiveListenerId, userAgent);
+    const now = Date.now();
+
+    if (name === "start") {
+      const result = await guard.startSession({
+        sessionId: crypto.randomUUID(),
+        deviceHash,
+        kind,
+        messageId,
+        now,
+        maxSessions: PLAYBACK_SESSION_LIMIT,
+        idleTtlMs: PLAYBACK_SESSION_IDLE_TTL_MS,
+      });
+      if (!result.ok) {
+        const retryAfter = Math.max(1, Math.ceil((Number(result.retryAfterMs) || PLAYBACK_SESSION_IDLE_TTL_MS) / 1000));
+        return playbackGuardResponse(
+          { error: result.error || "ACTIVE_SESSION_LIMIT", activeSessions: result.activeSessions, maxSessions: PLAYBACK_SESSION_LIMIT, retryAfter },
+          429, origin, env, retryAfter
+        );
+      }
+      logEvent("playback_session_started", { kind, messageId, activeSessions: result.activeSessions });
+      return playbackGuardResponse({
+        ok: true,
+        sessionId: result.sessionId,
+        activeSessions: result.activeSessions,
+        maxSessions: PLAYBACK_SESSION_LIMIT,
+        idleTtlMs: PLAYBACK_SESSION_IDLE_TTL_MS,
+      }, 200, origin, env);
+    }
+
+    if (!sessionId || sessionId.length > 128) {
+      return playbackGuardResponse({ error: "INVALID_PLAYBACK_SESSION" }, 400, origin, env);
+    }
+
+    if (name === "heartbeat") {
+      const cooldown = await guard.checkCooldown(deviceHash, now);
+      if (cooldown.cooldownUntil > now) {
+        const retryAfter = Math.max(1, Math.ceil((cooldown.cooldownUntil - now) / 1000));
+        return playbackGuardResponse({ error: "DEVICE_COOLDOWN", retryAfter }, 429, origin, env, retryAfter);
+      }
+      const result = await guard.heartbeat({ sessionId, deviceHash, now, idleTtlMs: PLAYBACK_SESSION_IDLE_TTL_MS });
+      if (!result.ok) {
+        const failure = await guard.recordFailure(deviceHash, now);
+        if (failure.cooldownUntil > now) {
+          const retryAfter = Math.max(1, Math.ceil((failure.cooldownUntil - now) / 1000));
+          return playbackGuardResponse({ error: "DEVICE_COOLDOWN", retryAfter }, 429, origin, env, retryAfter);
+        }
+        return playbackGuardResponse({ error: "PLAYBACK_SESSION_EXPIRED" }, 410, origin, env);
+      }
+      return playbackGuardResponse({ ok: true, activeSessions: result.activeSessions }, 200, origin, env);
+    }
+
+    if (name === "end") {
+      const result = await guard.endSession({ sessionId, deviceHash });
+      return playbackGuardResponse({ ok: true, released: result.released }, 200, origin, env);
+    }
+
+    return playbackGuardResponse({ error: "NOT_FOUND" }, 404, origin, env);
+  } catch (error) {
+    logFailure("playback_guard_failure", error, { action: name });
+    return playbackGuardResponse({ error: "PLAYBACK_GUARD_UNAVAILABLE" }, 503, origin, env, 5);
+  }
+}
+
+export class PlaybackSessionGuard extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    ctx.blockConcurrencyWhile(async () => {
+      ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS playback_sessions (
+          session_id TEXT PRIMARY KEY,
+          device_hash TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          message_id INTEGER NOT NULL,
+          created_at INTEGER NOT NULL,
+          last_seen_at INTEGER NOT NULL,
+          expires_at INTEGER NOT NULL
+        )
+      `);
+      ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS playback_sessions_expiry_idx ON playback_sessions(expires_at)");
+      ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS playback_device_abuse (
+          device_hash TEXT PRIMARY KEY,
+          window_started_at INTEGER NOT NULL,
+          failure_count INTEGER NOT NULL,
+          cooldown_until INTEGER NOT NULL
+        )
+      `);
     });
   }
 
-  return new Response(
-    JSON.stringify({ ok: true }),
-    { status: 200, headers }
-  );
+  async checkCooldown(deviceHash, now = Date.now()) {
+    const rows = this.ctx.storage.sql.exec(
+      "SELECT cooldown_until FROM playback_device_abuse WHERE device_hash = ? LIMIT 1",
+      deviceHash
+    ).toArray();
+    return { cooldownUntil: Number(rows[0]?.cooldown_until || 0) };
+  }
+
+  async recordFailure(deviceHash, now = Date.now()) {
+    const rows = this.ctx.storage.sql.exec(
+      "SELECT window_started_at, failure_count, cooldown_until FROM playback_device_abuse WHERE device_hash = ? LIMIT 1",
+      deviceHash
+    ).toArray();
+    const previous = rows[0] || null;
+    const existingCooldown = Number(previous?.cooldown_until || 0);
+    if (existingCooldown > now) return { cooldownUntil: existingCooldown, failures: Number(previous?.failure_count || 0) };
+
+    let windowStartedAt = Number(previous?.window_started_at || 0);
+    let failures = Number(previous?.failure_count || 0);
+    if (!windowStartedAt || now - windowStartedAt > PLAYBACK_ABUSE_WINDOW_MS) {
+      windowStartedAt = now;
+      failures = 0;
+    }
+    failures += 1;
+    const cooldownUntil = failures >= PLAYBACK_ABUSE_FAILURE_LIMIT ? now + PLAYBACK_COOLDOWN_MS : 0;
+    this.ctx.storage.sql.exec(
+      `INSERT INTO playback_device_abuse (device_hash, window_started_at, failure_count, cooldown_until)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(device_hash) DO UPDATE SET
+         window_started_at = excluded.window_started_at,
+         failure_count = excluded.failure_count,
+         cooldown_until = excluded.cooldown_until`,
+      deviceHash, windowStartedAt, failures, cooldownUntil
+    );
+    return { cooldownUntil, failures };
+  }
+
+  async startSession({ sessionId, deviceHash, kind, messageId, now = Date.now(), maxSessions = PLAYBACK_SESSION_LIMIT, idleTtlMs = PLAYBACK_SESSION_IDLE_TTL_MS }) {
+    const cooldown = await this.checkCooldown(deviceHash, now);
+    if (cooldown.cooldownUntil > now) {
+      return { ok: false, error: "DEVICE_COOLDOWN", retryAfterMs: cooldown.cooldownUntil - now };
+    }
+
+    this.ctx.storage.sql.exec("DELETE FROM playback_sessions WHERE expires_at <= ?", now);
+    // One active slot per browser/device identity; restarting playback replaces its old lease.
+    this.ctx.storage.sql.exec("DELETE FROM playback_sessions WHERE device_hash = ?", deviceHash);
+
+    const oldest = this.ctx.storage.sql.exec(
+      "SELECT session_id, last_seen_at FROM playback_sessions ORDER BY last_seen_at ASC LIMIT 1"
+    ).toArray()[0];
+    if (oldest && now - Number(oldest.last_seen_at) >= idleTtlMs) {
+      this.ctx.storage.sql.exec("DELETE FROM playback_sessions WHERE session_id = ?", String(oldest.session_id));
+    }
+
+    const count = Number(this.ctx.storage.sql.exec("SELECT COUNT(*) AS count FROM playback_sessions").toArray()[0]?.count || 0);
+    if (count >= maxSessions) {
+      return { ok: false, error: "ACTIVE_SESSION_LIMIT", activeSessions: count, retryAfterMs: idleTtlMs };
+    }
+
+    const expiresAt = now + idleTtlMs;
+    this.ctx.storage.sql.exec(
+      "INSERT INTO playback_sessions (session_id, device_hash, kind, message_id, created_at, last_seen_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      sessionId, deviceHash, kind, messageId, now, now, expiresAt
+    );
+    return { ok: true, sessionId, activeSessions: count + 1, expiresAt };
+  }
+
+  async heartbeat({ sessionId, deviceHash, now = Date.now(), idleTtlMs = PLAYBACK_SESSION_IDLE_TTL_MS }) {
+    this.ctx.storage.sql.exec("DELETE FROM playback_sessions WHERE expires_at <= ?", now);
+    this.ctx.storage.sql.exec(
+      "UPDATE playback_sessions SET last_seen_at = ?, expires_at = ? WHERE session_id = ? AND device_hash = ?",
+      now, now + idleTtlMs, sessionId, deviceHash
+    );
+    const rows = this.ctx.storage.sql.exec("SELECT changes() AS changed").toArray();
+    if (Number(rows[0]?.changed || 0) !== 1) return { ok: false, activeSessions: 0 };
+    const count = Number(this.ctx.storage.sql.exec("SELECT COUNT(*) AS count FROM playback_sessions").toArray()[0]?.count || 0);
+    return { ok: true, activeSessions: count };
+  }
+
+  async endSession({ sessionId, deviceHash }) {
+    this.ctx.storage.sql.exec(
+      "DELETE FROM playback_sessions WHERE session_id = ? AND device_hash = ?",
+      sessionId, deviceHash
+    );
+    const rows = this.ctx.storage.sql.exec("SELECT changes() AS changed").toArray();
+    return { released: Number(rows[0]?.changed || 0) === 1 };
+  }
 }
 
 
@@ -4127,7 +4360,7 @@ async function handleTelegramStatus(
       botIdentity,
       botApiStreaming: true,
       r2CacheConfigured: Boolean(env?.MEDIA_CACHE),
-      durableObjectsUsed: false,
+      durableObjectsUsed: Boolean(env?.PLAYBACK_GUARD),
       mediaIndexConfigured: Boolean(
         envString(env, "SUPABASE_URL") &&
         (envString(env, "SUPABASE_SECRET_KEY") || envString(env, "SUPABASE_SERVICE_ROLE_KEY"))
@@ -4216,7 +4449,7 @@ export default {
             directTelegram: false,
             botApiStreaming: true,
             r2Cache: true,
-            durableObjectsUsed: false,
+            durableObjectsUsed: Boolean(env?.PLAYBACK_GUARD),
           },
           200,
           origin,
