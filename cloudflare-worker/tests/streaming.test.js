@@ -1786,3 +1786,57 @@ describe("Playback session guard", () => {
     await expect(response.json()).resolves.toMatchObject({ error: "PLAYBACK_GUARD_UNAVAILABLE" });
   });
 });
+
+
+describe("Cross-isolate cache fill coordination", () => {
+  it("allows only one Worker isolate to own a cache-fill lock at a time", async () => {
+    const coordinatorName = "cache-lock-test-" + crypto.randomUUID();
+    const coordinator = env.PLAYBACK_GUARD.get(env.PLAYBACK_GUARD.idFromName(coordinatorName));
+
+    const first = await coordinator.acquireCacheFill({
+      ownerToken: "owner-a",
+      now: 1_000,
+      leaseMs: 10_000,
+    });
+    expect(first.acquired).toBe(true);
+
+    const blocked = await coordinator.acquireCacheFill({
+      ownerToken: "owner-b",
+      now: 2_000,
+      leaseMs: 10_000,
+    });
+    expect(blocked.acquired).toBe(false);
+
+    const wrongRelease = await coordinator.releaseCacheFill({ ownerToken: "owner-b" });
+    expect(wrongRelease.released).toBe(false);
+
+    const released = await coordinator.releaseCacheFill({ ownerToken: "owner-a" });
+    expect(released.released).toBe(true);
+
+    const nextOwner = await coordinator.acquireCacheFill({
+      ownerToken: "owner-b",
+      now: 2_000,
+      leaseMs: 10_000,
+    });
+    expect(nextOwner.acquired).toBe(true);
+  });
+
+  it("reclaims a cache-fill lock after its lease expires", async () => {
+    const coordinatorName = "cache-lock-expiry-test-" + crypto.randomUUID();
+    const coordinator = env.PLAYBACK_GUARD.get(env.PLAYBACK_GUARD.idFromName(coordinatorName));
+
+    const first = await coordinator.acquireCacheFill({
+      ownerToken: "owner-old",
+      now: 1_000,
+      leaseMs: 5_000,
+    });
+    expect(first.acquired).toBe(true);
+
+    const replacement = await coordinator.acquireCacheFill({
+      ownerToken: "owner-new",
+      now: 6_001,
+      leaseMs: 5_000,
+    });
+    expect(replacement.acquired).toBe(true);
+  });
+});
