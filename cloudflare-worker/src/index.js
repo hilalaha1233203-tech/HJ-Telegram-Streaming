@@ -1531,7 +1531,23 @@ function applyCors(headers, origin, env) {
     )
   );
 
-  if (origin && allowed.has(origin)) {
+  const isPagesPreviewOrigin = (() => {
+    if (!origin) return false;
+    try {
+      const parsed = new URL(origin);
+      return (
+        parsed.protocol === "https:" &&
+        parsed.origin === origin &&
+        !parsed.username &&
+        !parsed.password &&
+        /^(?:[a-f0-9]{8}|[a-z0-9](?:[a-z0-9-]{0,26}[a-z0-9])?)\.hj-groups-web\.pages\.dev$/.test(parsed.hostname)
+      );
+    } catch {
+      return false;
+    }
+  })();
+
+  if (origin && (allowed.has(origin) || isPagesPreviewOrigin)) {
     headers.set(
       "Access-Control-Allow-Origin",
       origin
