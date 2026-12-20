@@ -1993,6 +1993,19 @@ async function acquireR2StreamLease(env, descriptor, size) {
       });
       return null;
     }
+    const configuredMax = Number(envString(env, "R2_CACHE_MAX_BYTES"));
+    const maxBytes = Number.isSafeInteger(configuredMax) && configuredMax > 0
+      ? configuredMax
+      : R2_CACHE_DEFAULT_MAX_BYTES;
+    if (!result.indexInitialized || Number(result.totalBytes) > maxBytes) {
+      await enforceR2CacheLimit(env, cacheBucket(env)).catch((error) => {
+        logFailure("r2_lru_enforcement_failed", error, {
+          phase: "cache-hit",
+          kind: descriptor.kind,
+          messageId: descriptor.messageId,
+        });
+      });
+    }
     return { coordinator, leaseId };
   } catch (error) {
     logFailure("r2_cache_stream_pin_failed", error, {
@@ -3994,6 +4007,13 @@ export class PlaybackSessionGuard extends DurableObject {
         )
       `);
       ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS r2_cache_stream_lease_idx ON r2_cache_stream_leases(cache_key, expires_at)");
+      ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS r2_cache_state (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          index_initialized INTEGER NOT NULL DEFAULT 0
+        )
+      `);
+      ctx.storage.sql.exec("INSERT OR IGNORE INTO r2_cache_state (id, index_initialized) VALUES (1, 0)");
     });
   }
 
@@ -4229,8 +4249,9 @@ export class PlaybackSessionGuard extends DurableObject {
       }
     }
     this.ctx.storage.sql.exec("DELETE FROM r2_cache_stream_leases WHERE expires_at <= ?", now);
+    this.ctx.storage.sql.exec("UPDATE r2_cache_state SET index_initialized = 1 WHERE id = 1");
     const total = this.ctx.storage.sql.exec("SELECT COALESCE(SUM(size_bytes), 0) AS total_bytes FROM r2_cache_objects").toArray()[0];
-    return { indexed: keys.size, totalBytes: Number(total?.total_bytes || 0) };
+    return { indexed: keys.size, totalBytes: Number(total?.total_bytes || 0), indexInitialized: true };
   }
 
   async pinCacheObject({ key, size, leaseId, now = Date.now(), leaseMs = R2_CACHE_STREAM_LEASE_MS }) {
@@ -4260,7 +4281,14 @@ export class PlaybackSessionGuard extends DurableObject {
       "INSERT OR REPLACE INTO r2_cache_stream_leases (lease_id, cache_key, expires_at) VALUES (?, ?, ?)",
       token, cacheKey, expiresAt
     );
-    return { ok: true, expiresAt };
+    const total = this.ctx.storage.sql.exec("SELECT COALESCE(SUM(size_bytes), 0) AS total_bytes FROM r2_cache_objects").toArray()[0];
+    const state = this.ctx.storage.sql.exec("SELECT index_initialized FROM r2_cache_state WHERE id = 1 LIMIT 1").toArray()[0];
+    return {
+      ok: true,
+      expiresAt,
+      totalBytes: Number(total?.total_bytes || 0),
+      indexInitialized: Number(state?.index_initialized || 0) === 1,
+    };
   }
 
   async renewCacheStream({ leaseId, now = Date.now(), leaseMs = R2_CACHE_STREAM_LEASE_MS }) {
