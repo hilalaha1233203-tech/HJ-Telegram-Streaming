@@ -2731,6 +2731,25 @@ async function ensureMtprotoMediaCache(env, descriptor, expected, sourcePeerId, 
     let ownerToken = "";
     let ownsLock = false;
     const cacheKeyHash = await sha256Hex(descriptor.key);
+    let renewalTimer = null;
+    let stopLockRenewal = false;
+    const renewCacheLock = async () => {
+      if (stopLockRenewal || !coordinator || !ownerToken) return;
+      try {
+        const renewed = await coordinator.renewCacheFill({
+          ownerToken,
+          now: Date.now(),
+          leaseMs: CACHE_FILL_LOCK_LEASE_MS,
+        });
+        if (!renewed?.renewed) {
+          logEvent("cache_fill_lock_renewal_lost", { kind: descriptor.kind, messageId: descriptor.messageId, cacheKeyHash });
+          return;
+        }
+      } catch (error) {
+        logFailure("cache_fill_lock_renewal_failed", error, { kind: descriptor.kind, messageId: descriptor.messageId });
+      }
+      if (!stopLockRenewal) renewalTimer = setTimeout(renewCacheLock, CACHE_FILL_LOCK_RENEW_MS);
+    };
     if (env?.PLAYBACK_GUARD) {
       const coordinatorId = env.PLAYBACK_GUARD.idFromName("cache:" + cacheKeyHash);
       coordinator = env.PLAYBACK_GUARD.get(coordinatorId);
@@ -2738,7 +2757,7 @@ async function ensureMtprotoMediaCache(env, descriptor, expected, sourcePeerId, 
       const lock = await coordinator.acquireCacheFill({
         ownerToken,
         now: Date.now(),
-        leaseMs: 600_000,
+        leaseMs: CACHE_FILL_LOCK_LEASE_MS,
       });
       ownsLock = Boolean(lock?.acquired);
 
@@ -2772,6 +2791,7 @@ async function ensureMtprotoMediaCache(env, descriptor, expected, sourcePeerId, 
       }
       if (ownsLock) {
         logEvent("cache_fill_lock_acquired", { kind: descriptor.kind, messageId: descriptor.messageId, cacheKeyHash });
+        renewalTimer = setTimeout(renewCacheLock, CACHE_FILL_LOCK_RENEW_MS);
       }
     }
 
@@ -2782,6 +2802,8 @@ async function ensureMtprotoMediaCache(env, descriptor, expected, sourcePeerId, 
       await fillMtprotoMediaCache(env, descriptor, expected, sourcePeerId, sourceAccessHash, resolveSourceMessage);
       logEvent("telegram_origin_fetch_completed", { kind: descriptor.kind, messageId: descriptor.messageId, cacheKeyHash, size: descriptor.size });
     } finally {
+      stopLockRenewal = true;
+      if (renewalTimer) clearTimeout(renewalTimer);
       if (ownsLock && coordinator && ownerToken) {
         await coordinator.releaseCacheFill({ ownerToken }).then((result) => {
           if (result?.released) {
@@ -3565,6 +3587,8 @@ const PLAYBACK_ABUSE_FAILURE_LIMIT = 5;
 const PLAYBACK_START_BURST_LIMIT = 15;
 const PLAYBACK_MEDIA_REQUEST_LIMITS = Object.freeze({ audio: 180, video: 180, document: 360 });
 const PLAYBACK_COOLDOWN_MS = 60_000;
+const CACHE_FILL_LOCK_LEASE_MS = 600_000;
+const CACHE_FILL_LOCK_RENEW_MS = 120_000;
 
 function playbackGuardResponse(payload, status, origin, env, retryAfter = 0) {
   const headers = new Headers({
@@ -3939,6 +3963,16 @@ export class PlaybackSessionGuard extends DurableObject {
       ownerToken, now + leaseMs
     );
     return { acquired: true, expiresAt: now + leaseMs };
+  }
+
+  async renewCacheFill({ ownerToken, now = Date.now(), leaseMs = CACHE_FILL_LOCK_LEASE_MS }) {
+    this.ctx.storage.sql.exec(
+      "UPDATE playback_cache_fill_lock SET expires_at = ? WHERE id = 1 AND owner_token = ?",
+      now + leaseMs,
+      ownerToken
+    );
+    const rows = this.ctx.storage.sql.exec("SELECT changes() AS changed").toArray();
+    return { renewed: Number(rows[0]?.changed || 0) === 1, expiresAt: now + leaseMs };
   }
 
   async releaseCacheFill({ ownerToken }) {
