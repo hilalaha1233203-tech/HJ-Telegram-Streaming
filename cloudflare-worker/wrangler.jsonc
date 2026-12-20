@@ -19,9 +19,12 @@
       { "name": "PLAYBACK_GUARD", "class_name": "PlaybackSessionGuard" }
     ]
   },
-  "migrations": [
-    { "tag": "v1", "new_sqlite_classes": ["PlaybackSessionGuard"] }
-  ],
+  "exports": {
+    "PlaybackSessionGuard": {
+      "type": "durable-object",
+      "storage": "sqlite"
+    }
+  },
   "r2_buckets": [
     {
       "binding": "MEDIA_CACHE",
