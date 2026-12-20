@@ -3981,7 +3981,8 @@ export class PlaybackSessionGuard extends DurableObject {
           cache_key TEXT PRIMARY KEY,
           size_bytes INTEGER NOT NULL,
           last_access_at INTEGER NOT NULL,
-          evicting INTEGER NOT NULL DEFAULT 0
+          evicting INTEGER NOT NULL DEFAULT 0,
+          evicting_until INTEGER NOT NULL DEFAULT 0
         )
       `);
       ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS r2_cache_lru_idx ON r2_cache_objects(evicting, last_access_at)");
@@ -4201,6 +4202,10 @@ export class PlaybackSessionGuard extends DurableObject {
 
   async syncR2CacheIndex({ items = [], now = Date.now() }) {
     const normalized = Array.isArray(items) ? items : [];
+    this.ctx.storage.sql.exec(
+      "UPDATE r2_cache_objects SET evicting = 0, evicting_until = 0 WHERE evicting = 1 AND evicting_until <= ?",
+      now
+    );
     const keys = new Set(normalized.map((item) => String(item?.key || "")).filter(Boolean));
     for (const item of normalized) {
       const key = String(item?.key || "");
@@ -4233,6 +4238,10 @@ export class PlaybackSessionGuard extends DurableObject {
     const token = String(leaseId || "");
     const bytes = Number(size);
     if (!cacheKey || !token || !Number.isSafeInteger(bytes) || bytes < 0) return { ok: false, error: "INVALID_CACHE_LEASE" };
+    this.ctx.storage.sql.exec(
+      "UPDATE r2_cache_objects SET evicting = 0, evicting_until = 0 WHERE cache_key = ? AND evicting = 1 AND evicting_until <= ?",
+      cacheKey, now
+    );
     const existing = this.ctx.storage.sql.exec(
       "SELECT evicting FROM r2_cache_objects WHERE cache_key = ? LIMIT 1",
       cacheKey
@@ -4273,6 +4282,10 @@ export class PlaybackSessionGuard extends DurableObject {
   async reserveR2CacheEvictions({ targetBytes, now = Date.now() }) {
     const target = Math.max(0, Number(targetBytes) || 0);
     this.ctx.storage.sql.exec("DELETE FROM r2_cache_stream_leases WHERE expires_at <= ?", now);
+    this.ctx.storage.sql.exec(
+      "UPDATE r2_cache_objects SET evicting = 0, evicting_until = 0 WHERE evicting = 1 AND evicting_until <= ?",
+      now
+    );
     let total = Number(this.ctx.storage.sql.exec(
       "SELECT COALESCE(SUM(size_bytes), 0) AS total_bytes FROM r2_cache_objects"
     ).toArray()[0]?.total_bytes || 0);
@@ -4292,7 +4305,10 @@ export class PlaybackSessionGuard extends DurableObject {
       if (total <= target) break;
       const key = String(row.cache_key || "");
       const size = Number(row.size_bytes || 0);
-      this.ctx.storage.sql.exec("UPDATE r2_cache_objects SET evicting = 1 WHERE cache_key = ? AND evicting = 0", key);
+      this.ctx.storage.sql.exec(
+        "UPDATE r2_cache_objects SET evicting = 1, evicting_until = ? WHERE cache_key = ? AND evicting = 0",
+        now + 60_000, key
+      );
       const changed = Number(this.ctx.storage.sql.exec("SELECT changes() AS changed").toArray()[0]?.changed || 0);
       if (!changed) continue;
       candidates.push({ key, size });
@@ -4307,7 +4323,7 @@ export class PlaybackSessionGuard extends DurableObject {
       this.ctx.storage.sql.exec("DELETE FROM r2_cache_objects WHERE cache_key = ?", cacheKey);
       this.ctx.storage.sql.exec("DELETE FROM r2_cache_stream_leases WHERE cache_key = ?", cacheKey);
     } else {
-      this.ctx.storage.sql.exec("UPDATE r2_cache_objects SET evicting = 0 WHERE cache_key = ?", cacheKey);
+      this.ctx.storage.sql.exec("UPDATE r2_cache_objects SET evicting = 0, evicting_until = 0 WHERE cache_key = ?", cacheKey);
     }
     return { ok: true };
   }
