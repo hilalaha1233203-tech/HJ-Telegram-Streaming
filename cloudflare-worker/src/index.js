@@ -2182,7 +2182,17 @@ async function r2ObjectResponse(
     env,
   });
 
+  const lruEnabled = isLruManagedR2Key(descriptor?.key) && Boolean(r2CacheLruCoordinator(env));
   const lease = await acquireR2StreamLease(env, descriptor, object.size || totalSize);
+  if (lruEnabled && !lease) {
+    return mediaError(
+      503,
+      "R2_CACHE_STREAM_PIN_FAILED",
+      origin,
+      env,
+      "The media cache object is currently reserved for eviction. Retry playback shortly."
+    );
+  }
   return new Response(
     leasedR2Body(object.body, lease),
     {
@@ -2740,16 +2750,30 @@ async function handleChunkedMedia(
     const lease = await acquireR2StreamLease(env, chunkDescriptor, chunkDescriptor.size);
     if (lease) streamLeases.set(chunkDescriptor.key, lease);
   }
-  if (streamLeases.size === planEntries.length) {
-    await enforceR2CacheLimit(env, cacheBucket(env)).catch((error) => {
-      logFailure("r2_lru_enforcement_failed", error, { phase: "chunk-stream" });
-    });
-  } else {
+  const lruEnabled = planEntries.every((entry) =>
+    isLruManagedR2Key(entry.chunkDescriptor?.key)
+  ) && Boolean(r2CacheLruCoordinator(env));
+  if (lruEnabled && streamLeases.size !== planEntries.length) {
+    for (const lease of streamLeases.values()) {
+      await lease.coordinator.releaseCacheStream({ leaseId: lease.leaseId }).catch(() => {});
+    }
     logEvent("r2_lru_enforcement_skipped", {
       phase: "chunk-stream",
       reason: "not-all-requested-chunks-pinned",
       pinnedChunks: streamLeases.size,
       requestedChunks: planEntries.length,
+    });
+    return mediaError(
+      503,
+      "R2_CACHE_STREAM_PIN_FAILED",
+      origin,
+      env,
+      "One or more media chunks are currently reserved for eviction. Retry playback shortly."
+    );
+  }
+  if (lruEnabled) {
+    await enforceR2CacheLimit(env, cacheBucket(env)).catch((error) => {
+      logFailure("r2_lru_enforcement_failed", error, { phase: "chunk-stream" });
     });
   }
 
