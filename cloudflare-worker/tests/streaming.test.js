@@ -775,6 +775,16 @@ describe("Phase 3 channel-pinned playback guard", () => {
     expect(await readText(document)).toBe("%PDF-303!!");
   });
 
+  it("does not expose full protected Telegram documents through an unconfigured preview route", async () => {
+    const response = await request("/document/preview/message/303", {
+      headers: { Origin: ORIGIN },
+    });
+    expect(response.status).toBe(501);
+    const payload = await response.json();
+    expect(payload.error).toBe("DOCUMENT_PREVIEW_NOT_CONFIGURED");
+    expect(payload.detail).toMatch(/preview derivative has not been configured/i);
+  });
+
   it("allows only valid HTTPS Cloudflare Pages preview deployment origins", async () => {
     for (const previewOrigin of [
       "https://26e31719.hj-groups-web.pages.dev",
