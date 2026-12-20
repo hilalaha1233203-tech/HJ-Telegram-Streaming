@@ -46,6 +46,10 @@ jobs:
       - name: Worker integration tests
         run: npm test
 
+      - name: Production playback smoke (read-only 1-byte ranges)
+        if: github.event_name == 'pull_request'
+        run: node scripts/live-playback-smoke.mjs
+
       - name: Prepare temporary lockfile for dependency audit
         run: npm install --package-lock-only --ignore-scripts
 
