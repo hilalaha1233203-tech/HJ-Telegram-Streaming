@@ -105,11 +105,66 @@ describe("MTProto channel scan adapter", () => {
     expect(page.hasMore).toBe(true);
   });
 
-  it("rejects invite links until the authorized account has joined and resolved the channel", async () => {
+  it("resolves an invite link only when the authorized account is already a member, without joining", async () => {
+    const calls = [];
+    const client = {
+      async invoke(request) {
+        calls.push(["checkInvite", request]);
+        return { chat: { id: 123456, accessHash: 987654n } };
+      },
+      async getEntity(source) {
+        calls.push(["getEntity", source]);
+        return { id: 123456, accessHash: 987654n };
+      },
+      async getMessages(entity, params) {
+        calls.push(["getMessages", entity.id, params]);
+        return [{
+          id: 41,
+          date: new Date("2026-12-08T10:00:00Z"),
+          message: "Joined private channel episode",
+          media: {
+            document: {
+              id: 556n,
+              mimeType: "audio/mpeg",
+              size: 2048,
+              attributes: [{ className: "DocumentAttributeFilename", fileName: "private-episode.mp3" }],
+            },
+          },
+        }];
+      },
+    };
+
+    const page = await scanTelegramChannel({
+      source: "https://t.me/+AbCd_123",
+      type: "audio",
+      clientOverride: client,
+    });
+
+    expect(calls[0][0]).toBe("checkInvite");
+    expect(calls[0][1].hash).toBe("AbCd_123");
+    expect(calls[1]).toEqual(["getEntity", { id: 123456, accessHash: 987654n }]);
+    expect(calls[2]).toEqual(["getMessages", 123456, { limit: 100 }]);
+    expect(page.sourcePeerId).toBe("-100123456");
+    expect(page.source).toBe("-100123456");
+    expect(page.messages[0]).toMatchObject({ messageId: 41, sourcePeerId: "-100123456" });
+    expect(JSON.stringify(page)).not.toContain("AbCd_123");
+    expect(calls.some(([name]) => name.toLowerCase().includes("join"))).toBe(false);
+  });
+
+  it("rejects an invite link when the authorized account has not joined, without joining it", async () => {
+    const getMessages = vi.fn();
+    const client = {
+      async invoke() {
+        return { title: "Private channel", participantsCount: 10 };
+      },
+      getMessages,
+    };
+
     await expect(scanTelegramChannel({
       source: "https://t.me/+inviteHash",
-      clientOverride: {},
+      clientOverride: client,
     })).rejects.toMatchObject({ code: "TELEGRAM_INVITE_LINK_REQUIRES_JOINED_CHANNEL" });
+    expect(getMessages).not.toHaveBeenCalled();
   });
 });
 
