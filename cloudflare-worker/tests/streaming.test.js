@@ -1623,7 +1623,9 @@ describe("Phase 4 MTProto on-demand R2 cache", () => {
       id: overrides.documentId || "7654321",
       size: overrides.documentSize || bytes.byteLength,
       mimeType: "audio/mpeg",
-      attributes: [{ className: "DocumentAttributeFilename", fileName: "track.mp3" }],
+      attributes: Object.prototype.hasOwnProperty.call(overrides, "fileName")
+        ? (overrides.fileName ? [{ className: "DocumentAttributeFilename", fileName: overrides.fileName }] : [])
+        : [{ className: "DocumentAttributeFilename", fileName: "track.mp3" }],
     };
     const message = {
       id: overrides.messageId || 901,
@@ -1660,7 +1662,7 @@ describe("Phase 4 MTProto on-demand R2 cache", () => {
 
   it("uses safe inferred filenames when Telegram metadata omits a filename", async () => {
     const bytes = new TextEncoder().encode("abcdefghij");
-    const fake = resolverFor(bytes, { messageId: 910 });
+    const fake = resolverFor(bytes, { messageId: 910, fileName: "" });
     const response = await serve(910, policy(910, { telegram_source_file_name: "" }), fake.resolver);
     expect(response.status).toBe(200);
     expect(response.headers.get("Content-Disposition")).toContain("audio.m4a");
@@ -1668,33 +1670,38 @@ describe("Phase 4 MTProto on-demand R2 cache", () => {
     expect(fake.resolver).toHaveBeenCalledTimes(1);
   });
 
-  it("fills R2 on a miss, then serves cache hits and ranges without another MTProto client", async () => {
+  it("streams cold R2 misses directly from MTProto and preserves byte ranges without full-file cache writes", async () => {
     const bytes = new TextEncoder().encode("abcdefghij");
-    const fake = resolverFor(bytes);
-    const first = await serve(901, policy(901), fake.resolver);
+    const firstFake = resolverFor(bytes);
+    const first = await serve(901, policy(901), firstFake.resolver);
     expect(first.status).toBe(200);
-    expect(first.headers.get("X-HJ-Telegram-Cache")).toBe("HIT");
+    expect(first.headers.get("X-HJ-Telegram-Source")).toBe("mtproto-channel");
+    expect(first.headers.get("X-HJ-Telegram-Cache")).toBeNull();
+    expect(first.headers.get("X-HJ-Request-ID")).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(first.headers.get("Server-Timing")).toContain(first.headers.get("X-HJ-Request-ID"));
     expect(await readText(first)).toBe("abcdefghij");
-    expect(fake.resolver).toHaveBeenCalledTimes(1);
-    expect(fake.client.disconnect).toHaveBeenCalledTimes(1);
+    expect(firstFake.resolver).toHaveBeenCalledTimes(1);
+    expect(firstFake.client.disconnect).toHaveBeenCalledTimes(1);
 
-    const noSecondConnection = vi.fn(async () => {
-      throw new Error("MTProto must not be called for an R2 cache hit");
-    });
-    const range = await serve(901, policy(901), noSecondConnection, {
+    const rangeFake = resolverFor(bytes);
+    const range = await serve(901, policy(901), rangeFake.resolver, {
       headers: { Range: "bytes=2-4" },
     });
     expect(range.status).toBe(206);
     expect(range.headers.get("Content-Range")).toBe("bytes 2-4/10");
-    expect(range.headers.get("X-HJ-Telegram-Cache")).toBe("HIT");
+    expect(range.headers.get("X-HJ-Telegram-Source")).toBe("mtproto-channel");
     expect(await readText(range)).toBe("cde");
-    expect(noSecondConnection).not.toHaveBeenCalled();
+    expect(rangeFake.resolver).toHaveBeenCalledTimes(1);
 
-    const head = await serve(901, policy(901), noSecondConnection, { method: "HEAD" });
+    const headResolver = vi.fn(async () => {
+      throw new Error("HEAD cache miss must not connect to Telegram");
+    });
+    const head = await serve(901, policy(901), headResolver, { method: "HEAD" });
     expect(head.status).toBe(200);
     expect(head.headers.get("Content-Length")).toBe("10");
+    expect(head.headers.get("X-HJ-Telegram-Cache")).toBe("MISS");
     expect(await head.text()).toBe("");
-    expect(noSecondConnection).not.toHaveBeenCalled();
+    expect(headResolver).not.toHaveBeenCalled();
   });
 
   it("does not let a cached premium episode bypass entitlement checks", async () => {
@@ -1775,19 +1782,47 @@ describe("Phase 4 MTProto on-demand R2 cache", () => {
     expect(listed.objects).toHaveLength(0);
   });
 
-  it("coalesces concurrent cache misses within the same Worker isolate", async () => {
+  it("keeps concurrent cold-cache playback requests on independent MTProto streams", async () => {
     const bytes = new TextEncoder().encode("abcdefghij");
-    const fake = resolverFor(bytes, { messageId: 906 });
+    const clients = [];
+    const resolver = vi.fn(async ({ messageId }) => {
+      const client = {
+        disconnect: vi.fn(async () => {}),
+        iterDownload: vi.fn(async function* () {
+          yield bytes;
+        }),
+      };
+      clients.push(client);
+      return {
+        client,
+        ownsClient: true,
+        message: {
+          id: messageId,
+          file: { size: bytes.byteLength },
+          media: {
+            document: {
+              id: "7654321",
+              size: bytes.byteLength,
+              mimeType: "audio/mpeg",
+              attributes: [{ className: "DocumentAttributeFilename", fileName: "track.mp3" }],
+            },
+          },
+        },
+      };
+    });
     const [first, second] = await Promise.all([
-      serve(906, policy(906), fake.resolver),
-      serve(906, policy(906), fake.resolver),
+      serve(906, policy(906), resolver),
+      serve(906, policy(906), resolver),
     ]);
     expect(first.status).toBe(200);
     expect(second.status).toBe(200);
-    expect(fake.resolver).toHaveBeenCalledTimes(1);
-    expect(fake.client.disconnect).toHaveBeenCalledTimes(1);
+    expect(first.headers.get("X-HJ-Request-ID")).not.toBe(second.headers.get("X-HJ-Request-ID"));
+    expect(resolver).toHaveBeenCalledTimes(2);
+    expect(clients).toHaveLength(2);
     expect(await readText(first)).toBe("abcdefghij");
     expect(await readText(second)).toBe("abcdefghij");
+    expect(clients[0].disconnect).toHaveBeenCalledTimes(1);
+    expect(clients[1].disconnect).toHaveBeenCalledTimes(1);
   });
 });
 
