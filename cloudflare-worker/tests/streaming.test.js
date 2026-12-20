@@ -2072,3 +2072,76 @@ describe("Cross-isolate cache fill coordination", () => {
     expect(replacement.acquired).toBe(true);
   });
 });
+
+
+describe("R2 cache LRU and active stream protection", () => {
+  it("evicts least-recently-used cache objects but never reserves an active stream", async () => {
+    const coordinatorName = "cache-lru-test-" + crypto.randomUUID();
+    const coordinator = env.PLAYBACK_GUARD.get(env.PLAYBACK_GUARD.idFromName(coordinatorName));
+    const items = [
+      { key: "streaming-cache/mtproto-media/audio/old", size: 20, lastAccessAt: 100 },
+      { key: "streaming-cache/mtproto-media/audio/active", size: 30, lastAccessAt: 200 },
+      { key: "streaming-cache/mtproto-media/audio/recent", size: 40, lastAccessAt: 300 },
+    ];
+
+    await expect(coordinator.syncR2CacheIndex({ items, now: 1_000 }))
+      .resolves.toMatchObject({ indexed: 3, totalBytes: 90 });
+
+    const pinned = await coordinator.pinCacheObject({
+      key: items[1].key,
+      size: items[1].size,
+      leaseId: "active-stream-lease",
+      now: 1_000,
+      leaseMs: 10_000,
+    });
+    expect(pinned.ok).toBe(true);
+
+    const reservation = await coordinator.reserveR2CacheEvictions({
+      targetBytes: 50,
+      now: 1_100,
+    });
+    expect(reservation.candidates.map((item) => item.key)).toEqual([
+      items[0].key,
+      items[2].key,
+    ]);
+    expect(reservation.candidates.some((item) => item.key === items[1].key)).toBe(false);
+
+    await coordinator.finishR2CacheEviction({ key: items[0].key, deleted: true });
+    await coordinator.finishR2CacheEviction({ key: items[2].key, deleted: true });
+    const afterEviction = await coordinator.syncR2CacheIndex({
+      items: [items[1]],
+      now: 1_200,
+    });
+    expect(afterEviction.totalBytes).toBe(30);
+
+    await coordinator.releaseCacheStream({ leaseId: "active-stream-lease" });
+    const afterRelease = await coordinator.reserveR2CacheEvictions({
+      targetBytes: 0,
+      now: 1_300,
+    });
+    expect(afterRelease.candidates.map((item) => item.key)).toEqual([items[1].key]);
+  });
+
+  it("reclaims an abandoned stream pin after its lease expires", async () => {
+    const coordinatorName = "cache-lru-expiry-test-" + crypto.randomUUID();
+    const coordinator = env.PLAYBACK_GUARD.get(env.PLAYBACK_GUARD.idFromName(coordinatorName));
+    const key = "streaming-cache/mtproto-media/audio/expired-pin";
+    await coordinator.syncR2CacheIndex({
+      items: [{ key, size: 64, lastAccessAt: 100 }],
+      now: 1_000,
+    });
+    await coordinator.pinCacheObject({
+      key,
+      size: 64,
+      leaseId: "expired-stream-lease",
+      now: 1_000,
+      leaseMs: 1_000,
+    });
+
+    const reservation = await coordinator.reserveR2CacheEvictions({
+      targetBytes: 0,
+      now: 31_001,
+    });
+    expect(reservation.candidates).toEqual([{ key, size: 64 }]);
+  });
+});
