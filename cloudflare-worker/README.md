@@ -8,6 +8,8 @@ Browser -> Cloudflare Worker -> access/ticket check -> validated R2 range hit OR
 
 **Current production behavior (2026-12-20):** Episodes with immutable Telegram channel mappings use the Worker MTProto path. A validated R2 hit is served from R2 with byte-range support. On a cold R2 miss, the Worker streams the requested range directly from the pinned Telegram message; it does not wait for a full-file download and R2 promotion before playback starts. Legacy Bot API file-ID routes remain available for records that do not use the pinned-channel mapping.
 
+Cold-cache direct responses also include `X-HJ-Request-ID` and a `Server-Timing: hj` value. The website's support report can capture this correlation ID so the matching Worker log event can be found without exposing Telegram access hashes or session data.
+
 The root `server.js` Node implementation is not the website runtime. The Cloudflare Worker has its own MTProto implementation in `cloudflare-worker/src/mtproto-channel.js` and `cloudflare-worker/src/index.js`.
 ## Production routes
 
@@ -30,7 +32,7 @@ Compatibility / admin:
 - /listener/heartbeat
 - /listener/end
 
-OPTIONS is supported globally with CORS headers. Listener endpoints intentionally return 200 {"ok":true} and keep no state, so the existing frontend heartbeat code remains compatible without Durable Objects.
+OPTIONS is supported globally with CORS headers. Listener compatibility endpoints intentionally return 200 {"ok":true} and keep no listener state. The separate `PLAYBACK_GUARD` Durable Object remains required for playback-session guards, abuse/rate counters, cache-fill coordination, and R2 LRU/lease operations.
 
 ## R2 cache
 
