@@ -3719,11 +3719,20 @@ export class PlaybackSessionGuard extends DurableObject {
   }
 
   async checkCooldown(deviceHash, now = Date.now()) {
-    const rows = this.ctx.storage.sql.exec(
+    const failureRows = this.ctx.storage.sql.exec(
       "SELECT cooldown_until FROM playback_device_abuse WHERE device_hash = ? LIMIT 1",
       deviceHash
     ).toArray();
-    return { cooldownUntil: Number(rows[0]?.cooldown_until || 0) };
+    const startRows = this.ctx.storage.sql.exec(
+      "SELECT cooldown_until FROM playback_device_start_rate WHERE device_hash = ? LIMIT 1",
+      deviceHash
+    ).toArray();
+    return {
+      cooldownUntil: Math.max(
+        Number(failureRows[0]?.cooldown_until || 0),
+        Number(startRows[0]?.cooldown_until || 0)
+      ),
+    };
   }
 
   async recordFailure(deviceHash, now = Date.now()) {
