@@ -78,6 +78,25 @@ const BASE_MEDIA = {
     },
     body: new TextEncoder().encode("%PDF-303!!"),
   },
+  "document:304": {
+    index: {
+      storage_chat_id: 12345,
+      telegram_message_id: 304,
+      media_kind: "document",
+      file_id: "fid-d304",
+      file_unique_id: "uid-d304",
+      file_name: "book-304.epub",
+      mime_type: "application/epub+zip",
+      file_size: 8,
+      updated_at: "2026-12-20T00:00:00Z",
+    },
+    policy: {
+      id: 304,
+      access_type: "free",
+      available: true,
+    },
+    body: new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x45, 0x50, 0x55, 0x42]),
+  },
   "audio:907": {
     index: {
       storage_chat_id: 12345,
@@ -772,7 +791,15 @@ describe("Phase 3 channel-pinned playback guard", () => {
       headers: { Origin: ORIGIN },
     });
     expect(document.status).toBe(200);
+    expect(document.headers.get("Content-Type")).toBe("application/pdf");
     expect(await readText(document)).toBe("%PDF-303!!");
+
+    const epub = await request("/document/message/304", {
+      headers: { Origin: ORIGIN },
+    });
+    expect(epub.status).toBe(200);
+    expect(epub.headers.get("Content-Type")).toBe("application/epub+zip");
+    expect(await epub.arrayBuffer()).toHaveProperty("byteLength", 8);
   });
 
   it("does not expose full protected Telegram documents through an unconfigured preview route", async () => {
