@@ -4,12 +4,11 @@ The cloudflare-worker directory is the final containerless streaming runtime for
 
 ## Runtime
 
-Browser -> Cloudflare Worker -> access/ticket check -> R2 temporary cache -> browser.
+Browser -> Cloudflare Worker -> access/ticket check -> validated R2 range hit OR pinned Telegram MTProto direct stream OR legacy Bot API/chunk route -> browser.
 
-On a cache miss, the Worker resolves the stored Telegram Bot API file_id, downloads the source as a stream, writes a temporary R2 object, validates it, promotes it to the deterministic final key, and only then serves the requested bytes from R2.
+**Current production behavior (2026-12-20):** Episodes with immutable Telegram channel mappings use the Worker MTProto path. A validated R2 hit is served from R2 with byte-range support. On a cold R2 miss, the Worker streams the requested range directly from the pinned Telegram message; it does not wait for a full-file download and R2 promotion before playback starts. Legacy Bot API file-ID routes remain available for records that do not use the pinned-channel mapping.
 
-The root server.js Node/MTProto implementation is retained only as a rollback/manual-maintenance path. It is not bound by the final Cloudflare Worker runtime.
-
+The root `server.js` Node implementation is not the website runtime. The Cloudflare Worker has its own MTProto implementation in `cloudflare-worker/src/mtproto-channel.js` and `cloudflare-worker/src/index.js`.
 ## Production routes
 
 Media:
@@ -71,9 +70,9 @@ Every R2 cache HIT validates:
 
 A mismatch is treated as a MISS and the stale object is deleted before a safe rewrite.
 
-Cache writes use a temporary object under streaming-cache/....tmp-*. The Worker waits for the write to complete, validates the temporary object, streams that object into the deterministic final key, validates the final key, and only then serves it.
+For Bot API compatibility routes and controlled cache-warm operations, writes use a temporary object under streaming-cache/....tmp-*. The Worker validates the temporary object, promotes it to the deterministic final key, validates the final key, and only then serves it.
 
-Concurrent identical MISS requests are intentionally idempotent. They may both fetch/write the same deterministic key; only a fully validated object is served.
+Pinned MTProto cold-cache playback deliberately does not run this full-file write sequence in the foreground. It streams directly from Telegram on a cache miss; validated existing R2 objects remain unchanged and continue to serve as cache hits. Concurrent MISS write behavior applies only to routes that perform cache fills.
 
 ## Range / seek semantics
 
@@ -90,7 +89,7 @@ HEAD never needs to download Telegram media. OPTIONS remains a CORS preflight.
 
 ## Chunked playback for >20 MB Telegram files
 
-The Cloud Bot API getFile path cannot download a source above its 20 MB limit. For oversized episodes, the Worker checks the optional Phase 4 episode_chunks table.
+The Cloud Bot API getFile path cannot download a source above its 20 MB limit. For Bot API-indexed oversized episodes, the Worker checks the optional Phase 4 episode_chunks table. Immutable channel-mapped episodes use MTProto direct range streaming and are not subject to the Bot API 20 MB download limit.
 
 Expected schema:
 
@@ -129,13 +128,15 @@ The Worker never pretends an oversized source was cached successfully.
 
 ## Telegram source
 
-Only the stored Bot API file_id is used. The Worker calls getFile, then streams the returned file URL directly into R2. It does not buffer the whole source in Worker memory.
+The Worker supports two source paths:
 
-If Telegram reports or returns a source size inconsistent with the verified index/chunk metadata, the request fails safely and the media is not served.
+- **Immutable channel-mapped episodes:** it resolves the exact Telegram peer ID, access hash, and message ID from the stored Supabase mapping, then reads the original channel message through MTProto. A validated R2 hit serves cached bytes; a cold miss streams directly from that pinned message. The access hash and MTProto session remain server-side and are never sent to the browser.
+- **Legacy Bot API-indexed media:** it uses the stored Bot API `file_id` and `getFile` route where that is the configured source path. The Bot API download-size limit applies to this compatibility route, not to the pinned MTProto path.
 
+For source-pinned playback, the Worker validates the returned Telegram message ID and its document identity, file size, and MIME type against the imported mapping. A mismatch fails safely with a diagnostic error rather than serving a different file.
 ## Cleanup
 
-No Durable Objects, heartbeats, leases, alarms, or listener state are used by the streaming runtime.
+`PLAYBACK_GUARD` is a required Durable Object binding for playback-session guards, abuse/rate counters, cache-fill coordination, and R2 LRU/lease operations. The cold-cache direct-stream change does not modify its class, namespace, or stored state. Listener compatibility endpoints remain separate from the media byte-stream path.
 
 R2 lifecycle rule:
 
@@ -160,6 +161,9 @@ Set these in the Cloudflare Worker environment. Never commit real values:
 
 ```
 TELEGRAM_BOT_TOKEN
+TELEGRAM_API_ID
+TELEGRAM_API_HASH
+TELEGRAM_SESSION
 SUPABASE_URL
 SUPABASE_PUBLISHABLE_KEY
 SUPABASE_SERVICE_ROLE_KEY
@@ -256,14 +260,7 @@ Immutable playback identity:
 - Source-pinned media uses MTProto `getMessages({ ids })` and `iterDownload`, including HEAD and single byte-range handling.
 - Legacy rows without source peer IDs continue to use the existing indexed Bot API route. The Worker never silently falls back to message-ID-only lookup when a source peer ID is present.
 
-MTProto Worker secrets (configure only during approved pre-production):
-```
-TELEGRAM_API_ID
-TELEGRAM_API_HASH
-TELEGRAM_SESSION
-```
-
-The Worker uses the pinned `teleproto@1.229.0` package and `nodejs_compat`. Credentials and session strings must be configured as Cloudflare Worker secrets; never commit them. Live session authorization and real channel playback remain unverified until the final pre-production gate. Source-pinned media currently streams directly from MTProto; Phase 4 adds R2 on-demand caching.
+The production Worker already has the MTProto secrets configured. The Worker uses the pinned `teleproto@1.229.0` package and `nodejs_compat`. Never commit secret values or regenerate the active session. Source-pinned playback serves validated R2 hits and uses direct MTProto range streaming on cold misses; the existing R2 cache and Durable Object bindings are preserved.
 
 Access-hash handling:
 - The Admin scan response includes the resolved channel access hash so the explicit Add action can persist it.
