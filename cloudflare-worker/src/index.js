@@ -29,6 +29,7 @@ const MAX_R2_SINGLE_PUT_BYTES = (5 * 1024 * 1024 * 1024) - (5 * 1024 * 1024);
 const R2_CACHE_DEFAULT_MAX_BYTES = 8 * 1024 * 1024 * 1024;
 const R2_CACHE_EVICT_TARGET_RATIO = 0.85;
 const R2_CACHE_STREAM_LEASE_MS = 15 * 60 * 1000;
+const R2_CACHE_STREAM_RENEW_INTERVAL_MS = 5 * 60 * 1000;
 const R2_CACHE_LRU_COORDINATOR_NAME = "cache:lru:v1";
 const mtprotoCacheFillPromises = new Map();
 const LISTENER_PATHS = new Set([
@@ -2006,6 +2007,7 @@ function leasedR2Body(body, lease) {
   if (!lease || !body?.getReader) return body;
   const reader = body.getReader();
   let released = false;
+  let lastRenewedAt = Date.now();
   const release = async () => {
     if (released) return;
     released = true;
@@ -2014,11 +2016,15 @@ function leasedR2Body(body, lease) {
   return new ReadableStream({
     async pull(controller) {
       try {
-        await lease.coordinator.renewCacheStream({
-          leaseId: lease.leaseId,
-          now: Date.now(),
-          leaseMs: R2_CACHE_STREAM_LEASE_MS,
-        }).catch(() => null);
+        const now = Date.now();
+        if (now - lastRenewedAt >= R2_CACHE_STREAM_RENEW_INTERVAL_MS) {
+          await lease.coordinator.renewCacheStream({
+            leaseId: lease.leaseId,
+            now,
+            leaseMs: R2_CACHE_STREAM_LEASE_MS,
+          }).catch(() => null);
+          lastRenewedAt = now;
+        }
         const item = await reader.read();
         if (item.done) {
           controller.close();
