@@ -2140,7 +2140,7 @@ describe("R2 cache LRU and active stream protection", () => {
 
     const reservation = await coordinator.reserveR2CacheEvictions({
       targetBytes: 0,
-      now: 2_001,
+      now: 31_001,
     });
     expect(reservation.candidates).toEqual([{ key, size: 64 }]);
   });
