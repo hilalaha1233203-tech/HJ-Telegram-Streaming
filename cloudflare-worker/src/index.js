@@ -3150,6 +3150,24 @@ async function handleMedia(
     return mediaError(400, "INVALID_TELEGRAM_SOURCE_PEER_ID", origin, env);
   }
 
+  const listenerId = String(mediaUrl.searchParams.get("listener_id") || "").trim().slice(0, 256);
+  if (listenerId && env?.PLAYBACK_GUARD) {
+    try {
+      const guard = await getPlaybackGuard(env, request);
+      const deviceHash = await playbackDeviceHash(listenerId, request.headers.get("user-agent") || "");
+      const limit = PLAYBACK_MEDIA_REQUEST_LIMITS[kind] || PLAYBACK_MEDIA_REQUEST_LIMITS.audio;
+      const rate = await guard.recordMediaRequest(deviceHash, kind, Date.now(), limit);
+      if (rate.cooldownUntil > Date.now()) {
+        const retryAfter = Math.max(1, Math.ceil((rate.cooldownUntil - Date.now()) / 1000));
+        logEvent("playback_device_media_cooldown", { kind, messageId: parsedMessageId, requestCount: rate.requests, limit });
+        return playbackGuardResponse({ error: "DEVICE_COOLDOWN", retryAfter, limit }, 429, origin, env, retryAfter);
+      }
+    } catch (error) {
+      logFailure("playback_media_rate_guard_unavailable", error, { kind, messageId: parsedMessageId });
+      // Do not interrupt otherwise-authorized media when the optional abuse guard is unavailable.
+    }
+  }
+
   const access = await inspectMediaAccess(
     env,
     request,
@@ -3545,6 +3563,7 @@ const PLAYBACK_SESSION_IDLE_TTL_MS = 60_000;
 const PLAYBACK_ABUSE_WINDOW_MS = 60_000;
 const PLAYBACK_ABUSE_FAILURE_LIMIT = 5;
 const PLAYBACK_START_BURST_LIMIT = 15;
+const PLAYBACK_MEDIA_REQUEST_LIMITS = Object.freeze({ audio: 180, video: 180, document: 360 });
 const PLAYBACK_COOLDOWN_MS = 60_000;
 
 function playbackGuardResponse(payload, status, origin, env, retryAfter = 0) {
@@ -3729,6 +3748,14 @@ export class PlaybackSessionGuard extends DurableObject {
           cooldown_until INTEGER NOT NULL
         )
       `);
+      ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS playback_device_media_rate (
+          device_hash TEXT PRIMARY KEY,
+          window_started_at INTEGER NOT NULL,
+          request_count INTEGER NOT NULL,
+          cooldown_until INTEGER NOT NULL
+        )
+      `);
     });
   }
 
@@ -3741,10 +3768,15 @@ export class PlaybackSessionGuard extends DurableObject {
       "SELECT cooldown_until FROM playback_device_start_rate WHERE device_hash = ? LIMIT 1",
       deviceHash
     ).toArray();
+    const mediaRows = this.ctx.storage.sql.exec(
+      "SELECT cooldown_until FROM playback_device_media_rate WHERE device_hash = ? LIMIT 1",
+      deviceHash
+    ).toArray();
     return {
       cooldownUntil: Math.max(
         Number(failureRows[0]?.cooldown_until || 0),
-        Number(startRows[0]?.cooldown_until || 0)
+        Number(startRows[0]?.cooldown_until || 0),
+        Number(mediaRows[0]?.cooldown_until || 0)
       ),
     };
   }
@@ -3805,6 +3837,36 @@ export class PlaybackSessionGuard extends DurableObject {
       deviceHash, windowStartedAt, starts, cooldownUntil
     );
     return { cooldownUntil, starts };
+  }
+
+  async recordMediaRequest(deviceHash, kind, now = Date.now(), limit = PLAYBACK_MEDIA_REQUEST_LIMITS[kind] || 180) {
+    const cooldown = await this.checkCooldown(deviceHash, now);
+    if (cooldown.cooldownUntil > now) {
+      return { cooldownUntil: cooldown.cooldownUntil, requests: 0 };
+    }
+    const rows = this.ctx.storage.sql.exec(
+      "SELECT window_started_at, request_count, cooldown_until FROM playback_device_media_rate WHERE device_hash = ? LIMIT 1",
+      deviceHash
+    ).toArray();
+    const previous = rows[0] || null;
+    let windowStartedAt = Number(previous?.window_started_at || 0);
+    let requests = Number(previous?.request_count || 0);
+    if (!windowStartedAt || now - windowStartedAt >= PLAYBACK_ABUSE_WINDOW_MS) {
+      windowStartedAt = now;
+      requests = 0;
+    }
+    requests += 1;
+    const cooldownUntil = requests > limit ? now + PLAYBACK_COOLDOWN_MS : 0;
+    this.ctx.storage.sql.exec(
+      `INSERT INTO playback_device_media_rate (device_hash, window_started_at, request_count, cooldown_until)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(device_hash) DO UPDATE SET
+         window_started_at = excluded.window_started_at,
+         request_count = excluded.request_count,
+         cooldown_until = excluded.cooldown_until`,
+      deviceHash, windowStartedAt, requests, cooldownUntil
+    );
+    return { cooldownUntil, requests };
   }
 
   async startSession({ sessionId, deviceHash, kind, messageId, now = Date.now(), maxSessions = PLAYBACK_SESSION_LIMIT, idleTtlMs = PLAYBACK_SESSION_IDLE_TTL_MS }) {
