@@ -2709,9 +2709,18 @@ async function handleChunkedMedia(
     const lease = await acquireR2StreamLease(env, chunkDescriptor, chunkDescriptor.size);
     if (lease) streamLeases.set(chunkDescriptor.key, lease);
   }
-  await enforceR2CacheLimit(env, cacheBucket(env)).catch((error) => {
-    logFailure("r2_lru_enforcement_failed", error, { phase: "chunk-stream" });
-  });
+  if (streamLeases.size === planEntries.length) {
+    await enforceR2CacheLimit(env, cacheBucket(env)).catch((error) => {
+      logFailure("r2_lru_enforcement_failed", error, { phase: "chunk-stream" });
+    });
+  } else {
+    logEvent("r2_lru_enforcement_skipped", {
+      phase: "chunk-stream",
+      reason: "not-all-requested-chunks-pinned",
+      pinnedChunks: streamLeases.size,
+      requestedChunks: planEntries.length,
+    });
+  }
 
   const first = descriptors[0];
   const aggregateVersion = await sha256Hex(
