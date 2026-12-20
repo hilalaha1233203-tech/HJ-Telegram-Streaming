@@ -511,6 +511,47 @@ describe("Private Telegram scan mapping persistence", () => {
     expect(state.calls.privateMappingAuthorization).toContain("Bearer " + env.SUPABASE_SERVICE_ROLE_KEY);
   });
 
+  it("persists PDF and EPUB source mappings as Telegram documents", async () => {
+    const documentPage = {
+      sourcePeerId: "-100123456",
+      messages: [
+        {
+          messageId: 502,
+          sourcePeerId: "-100123456",
+          sourceAccessHash: "987654321",
+          documentId: "7654322",
+          size: 4096,
+          mimeType: "application/pdf",
+          fileName: "novel.pdf",
+        },
+        {
+          messageId: 503,
+          sourcePeerId: "-100123456",
+          sourceAccessHash: "987654321",
+          documentId: "7654323",
+          size: 8192,
+          mimeType: "application/epub+zip",
+          fileName: "novel.epub",
+        },
+      ],
+    };
+
+    const result = await persistPrivateTelegramSourceMappings(env, "document", documentPage);
+    expect(result).toEqual({ saved: 2, metadataSaved: true });
+    expect(state.sourceMappings.get("document:-100123456:502")).toMatchObject({
+      media_kind: "document",
+      document_id: "7654322",
+      mime_type: "application/pdf",
+      file_name: "novel.pdf",
+    });
+    expect(state.sourceMappings.get("document:-100123456:503")).toMatchObject({
+      media_kind: "document",
+      document_id: "7654323",
+      mime_type: "application/epub+zip",
+      file_name: "novel.epub",
+    });
+  });
+
   it("accepts the Supabase sb_secret key when the legacy service-role variable is unset", async () => {
     const secretOnlyEnv = {
       ...env,
