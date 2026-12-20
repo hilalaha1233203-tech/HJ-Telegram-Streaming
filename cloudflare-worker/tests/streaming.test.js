@@ -1862,6 +1862,24 @@ describe("Playback session guard", () => {
     expect(otherDevice.ok).toBe(true);
   });
 
+  it("cools down only a device that exceeds the media-request burst threshold", async () => {
+    const guardName = "playback-media-rate-test-" + crypto.randomUUID();
+    const guard = env.PLAYBACK_GUARD.get(env.PLAYBACK_GUARD.idFromName(guardName));
+    let last;
+
+    for (let index = 0; index < 181; index += 1) {
+      last = await guard.recordMediaRequest("media-rate-device", "audio", 20_000 + index, 180);
+      if (index < 180) expect(last.cooldownUntil).toBe(0);
+    }
+
+    expect(last).toMatchObject({ cooldownUntil: 80_180, requests: 181 });
+    await expect(guard.checkCooldown("media-rate-device", 20_200)).resolves.toMatchObject({ cooldownUntil: 80_180 });
+
+    const otherDevice = await guard.recordMediaRequest("unaffected-media-device", "audio", 20_200, 180);
+    expect(otherDevice.cooldownUntil).toBe(0);
+    expect(otherDevice.requests).toBe(1);
+  });
+
   it("requires the Cloudflare client IP rather than sharing an unknown-IP bucket", async () => {
     const response = await request("/listener/start?kind=audio&messageId=902&listenerId=device-no-ip-00001", {
       method: "POST",
