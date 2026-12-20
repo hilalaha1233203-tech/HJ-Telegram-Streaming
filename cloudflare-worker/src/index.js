@@ -2730,8 +2730,8 @@ async function ensureMtprotoMediaCache(env, descriptor, expected, sourcePeerId, 
     let coordinator = null;
     let ownerToken = "";
     let ownsLock = false;
+    const cacheKeyHash = await sha256Hex(descriptor.key);
     if (env?.PLAYBACK_GUARD) {
-      const cacheKeyHash = await sha256Hex(descriptor.key);
       const coordinatorId = env.PLAYBACK_GUARD.idFromName("cache:" + cacheKeyHash);
       coordinator = env.PLAYBACK_GUARD.get(coordinatorId);
       ownerToken = crypto.randomUUID();
@@ -2743,13 +2743,17 @@ async function ensureMtprotoMediaCache(env, descriptor, expected, sourcePeerId, 
       ownsLock = Boolean(lock?.acquired);
 
       if (!ownsLock) {
+        logEvent("cache_fill_lock_wait", { kind: descriptor.kind, messageId: descriptor.messageId, cacheKeyHash });
         // Another Worker isolate owns the source fetch. Wait for its validated R2 object
         // rather than opening a second MTProto connection for the same media.
         const waitUntil = Date.now() + 15_000;
         while (Date.now() < waitUntil) {
           await new Promise((resolve) => setTimeout(resolve, 250));
           const current = await bucket.head(descriptor.key);
-          if (validateCacheObject(current, expected).ok) return;
+          if (validateCacheObject(current, expected).ok) {
+            logEvent("cache_fill_wait_completed", { kind: descriptor.kind, messageId: descriptor.messageId, cacheKeyHash });
+            return;
+          }
         }
 
         const retryLock = await coordinator.acquireCacheFill({
@@ -2759,21 +2763,31 @@ async function ensureMtprotoMediaCache(env, descriptor, expected, sourcePeerId, 
         });
         ownsLock = Boolean(retryLock?.acquired);
         if (!ownsLock) {
+          logEvent("cache_fill_lock_busy", { kind: descriptor.kind, messageId: descriptor.messageId, cacheKeyHash });
           throw Object.assign(
             new Error("Another Worker isolate is still filling this Telegram media cache."),
             { code: "MTPROTO_R2_CACHE_FILL_IN_PROGRESS" }
           );
         }
       }
+      if (ownsLock) {
+        logEvent("cache_fill_lock_acquired", { kind: descriptor.kind, messageId: descriptor.messageId, cacheKeyHash });
+      }
     }
 
     try {
       const rechecked = await getValidatedCache(bucket, descriptor, expected);
       if (rechecked.hit) return;
+      logEvent("telegram_origin_fetch_started", { kind: descriptor.kind, messageId: descriptor.messageId, cacheKeyHash, size: descriptor.size });
       await fillMtprotoMediaCache(env, descriptor, expected, sourcePeerId, sourceAccessHash, resolveSourceMessage);
+      logEvent("telegram_origin_fetch_completed", { kind: descriptor.kind, messageId: descriptor.messageId, cacheKeyHash, size: descriptor.size });
     } finally {
       if (ownsLock && coordinator && ownerToken) {
-        await coordinator.releaseCacheFill({ ownerToken }).catch((error) => {
+        await coordinator.releaseCacheFill({ ownerToken }).then((result) => {
+          if (result?.released) {
+            logEvent("cache_fill_lock_released", { kind: descriptor.kind, messageId: descriptor.messageId, cacheKeyHash });
+          }
+        }).catch((error) => {
           logFailure("cache_fill_lock_release_failed", error, {
             kind: descriptor.kind,
             messageId: descriptor.messageId,
