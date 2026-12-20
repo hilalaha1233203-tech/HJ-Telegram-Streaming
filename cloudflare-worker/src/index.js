@@ -1576,6 +1576,29 @@ function applyCors(headers, origin, env) {
   headers.set("Cross-Origin-Resource-Policy", "cross-origin");
 }
 
+function getPlaybackTraceId(request) {
+  try {
+    const value = String(new URL(request.url).searchParams.get("hj_trace_id") || "").trim();
+    return /^[A-Za-z0-9_-]{16,64}$/.test(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function applyPlaybackTraceHeaders(headers, playbackTraceId) {
+  if (!playbackTraceId) return headers;
+  headers.set("X-HJ-Playback-Trace-ID", playbackTraceId);
+  const exposed = String(headers.get("Access-Control-Expose-Headers") || "")
+    .split(",")
+    .map((value) => value.trim())
+    .filter(Boolean);
+  if (!exposed.some((value) => value.toLowerCase() === "x-hj-playback-trace-id")) {
+    exposed.push("X-HJ-Playback-Trace-ID");
+  }
+  headers.set("Access-Control-Expose-Headers", exposed.join(", "));
+  return headers;
+}
+
 function jsonResponse(data, status, origin, env) {
   const headers = new Headers({
     "Content-Type": "application/json; charset=utf-8",
@@ -2138,13 +2161,15 @@ async function r2ObjectResponse(
   env,
   chunked = false,
   source = "r2-cache",
-  filename = ""
+  filename = "",
+  playbackTraceId = null
 ) {
   if (!object?.body) {
     throw new Error("R2 cache object body is unavailable.");
   }
 
   logEvent("r2_stream", {
+    playbackTraceId,
     kind: descriptor.kind,
     messageId: descriptor.messageId,
     chunkIndex:
@@ -2181,6 +2206,8 @@ async function r2ObjectResponse(
     origin,
     env,
   });
+
+  applyPlaybackTraceHeaders(headers, playbackTraceId);
 
   const lruEnabled = isLruManagedR2Key(descriptor?.key) && Boolean(r2CacheLruCoordinator(env));
   const lease = await acquireR2StreamLease(env, descriptor, object.size || totalSize);
@@ -3074,6 +3101,7 @@ async function ensureMtprotoMediaCache(env, descriptor, expected, sourcePeerId, 
 }
 
 export async function serveMtprotoMediaFromR2(request, env, kind, messageId, sourcePeerId, policyRow, origin, resolveSourceMessage = resolveTelegramSourceMessage) {
+  const playbackTraceId = getPlaybackTraceId(request);
   const descriptor = await buildMtprotoCacheDescriptor(kind, messageId, sourcePeerId, policyRow);
   if (descriptor.error) {
     const status = descriptor.error === "MTPROTO_R2_SINGLE_PUT_LIMIT" ? 413
@@ -3114,7 +3142,7 @@ export async function serveMtprotoMediaFromR2(request, env, kind, messageId, sou
   try {
     cached = await getValidatedCache(bucket, descriptor, expected);
   } catch (error) {
-    logFailure("failure", error, { phase: "mtproto-r2-cache-check", kind, messageId });
+    logFailure("failure", error, { playbackTraceId, phase: "mtproto-r2-cache-check", kind, messageId });
     return mediaError(503, "MTPROTO_R2_CACHE_CHECK_FAILED", origin, env);
   }
 
@@ -3131,13 +3159,14 @@ export async function serveMtprotoMediaFromR2(request, env, kind, messageId, sou
         origin,
         env,
       });
+      applyPlaybackTraceHeaders(headers, playbackTraceId);
       return new Response(null, { status: range.partial ? 206 : 200, headers });
     }
 
     const object = await getCachedBody(bucket, descriptor.key, range);
     if (object?.body) {
       return await r2ObjectResponse(
-        object, range, descriptor, descriptor.size, origin, env, false, "r2-cache", descriptor.filename
+        object, range, descriptor, descriptor.size, origin, env, false, "r2-cache", descriptor.filename, playbackTraceId
       );
     }
   }
@@ -3154,12 +3183,14 @@ export async function serveMtprotoMediaFromR2(request, env, kind, messageId, sou
       origin,
       env,
     });
-    return new Response(null, { status: range.partial ? 206 : 200, headers });
+    applyPlaybackTraceHeaders(headers, playbackTraceId);
+      return new Response(null, { status: range.partial ? 206 : 200, headers });
   }
 
   const requestId = crypto.randomUUID();
   logEvent("mtproto_cold_cache_direct_stream", {
     requestId,
+    playbackTraceId,
     kind,
     messageId,
     sourcePeerId,
@@ -3213,6 +3244,7 @@ async function streamSourcePinnedMedia(request, env, kind, messageId, sourcePeer
 }
 
 async function streamSourcePinnedMediaDirect(request, env, kind, messageId, sourcePeerId, sourceAccessHash, origin, policyRow = null, resolveSourceMessage = resolveTelegramSourceMessage, requestId = crypto.randomUUID()) {
+  const playbackTraceId = getPlaybackTraceId(request);
   if (!/^-?\d+$/.test(String(sourceAccessHash || "")) || String(sourceAccessHash) === "0") {
     return mediaError(422, "TELEGRAM_SOURCE_ACCESS_HASH_MISSING", origin, env, "The original channel access mapping is missing. Re-scan and re-import this item before playback.");
   }
@@ -3226,7 +3258,7 @@ async function streamSourcePinnedMediaDirect(request, env, kind, messageId, sour
       messageId,
     });
   } catch (error) {
-    logFailure("mtproto_direct_source_lookup_failed", error, { requestId, kind, messageId, sourcePeerId });
+    logFailure("mtproto_direct_source_lookup_failed", error, { requestId, playbackTraceId, kind, messageId, sourcePeerId });
     const code = String(error?.code || "");
     const status = code === "MTPROTO_CONFIG_MISSING" || code === "MTPROTO_SESSION_NOT_AUTHORIZED" ? 503
       : code === "TELEGRAM_SOURCE_PEER_MISMATCH" ? 403
@@ -3320,12 +3352,14 @@ async function streamSourcePinnedMediaDirect(request, env, kind, messageId, sour
       if (!exposedHeaders.some((value) => value.toLowerCase() === name.toLowerCase())) exposedHeaders.push(name);
     }
     headers.set("Access-Control-Expose-Headers", exposedHeaders.join(", "));
+    applyPlaybackTraceHeaders(headers, playbackTraceId);
 
     const status = range.partial ? 206 : 200;
     if (request.method === "HEAD") return new Response(null, { status, headers });
 
     logEvent("mtproto_direct_stream_started", {
       requestId,
+      playbackTraceId,
       kind,
       messageId,
       sourcePeerId,
@@ -3342,7 +3376,7 @@ async function streamSourcePinnedMediaDirect(request, env, kind, messageId, sour
       const download = await resolved.client.iterDownload(resolved.message, { offset: alignedOffset });
       iterator = download[Symbol.asyncIterator]();
     } catch (error) {
-      logFailure("mtproto_direct_stream_start_failed", error, { requestId, kind, messageId, sourcePeerId, rangeStart: range.start, rangeLength: range.length });
+      logFailure("mtproto_direct_stream_start_failed", error, { requestId, playbackTraceId, kind, messageId, sourcePeerId, rangeStart: range.start, rangeLength: range.length });
       return mediaError(502, "TELEGRAM_SOURCE_DOWNLOAD_START_FAILED", origin, env);
     }
 
@@ -3355,7 +3389,7 @@ async function streamSourcePinnedMediaDirect(request, env, kind, messageId, sour
             const next = await iterator.next();
             if (next.done) {
               const error = new Error("Telegram source ended before the requested media range was complete.");
-              logFailure("mtproto_direct_stream_failed", error, { requestId, kind, messageId, sourcePeerId, rangeStart: range.start, rangeLength: range.length });
+              logFailure("mtproto_direct_stream_failed", error, { requestId, playbackTraceId, kind, messageId, sourcePeerId, rangeStart: range.start, rangeLength: range.length });
               await releaseClient();
               controller.error(error);
               return;
@@ -3378,6 +3412,7 @@ async function streamSourcePinnedMediaDirect(request, env, kind, messageId, sour
               try { await iterator.return?.(); } catch {}
               logEvent("mtproto_direct_stream_completed", {
                 requestId,
+                playbackTraceId,
                 kind,
                 messageId,
                 sourcePeerId,
