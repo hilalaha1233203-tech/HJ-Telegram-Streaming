@@ -2913,7 +2913,9 @@ export async function serveMtprotoMediaFromR2(request, env, kind, messageId, sou
           ? "The original Telegram media changed after import. Re-scan and re-import this episode."
           : code === "TELEGRAM_SOURCE_ACCESS_HASH_MISSING"
             ? "The original channel access mapping is missing. Re-scan and re-import this episode."
-            : "Telegram source media could not be safely cached. Retry after checking the source and R2 availability.";
+            : code === "MTPROTO_R2_CACHE_FILL_IN_PROGRESS"
+              ? "Another Worker instance is already filling this media cache. Retry in a few seconds."
+              : "Telegram source media could not be safely cached. Retry after checking the source and R2 availability.";
     return mediaError(status, code || "MTPROTO_R2_CACHE_FILL_FAILED", origin, env, detail);
   }
 
