@@ -1813,7 +1813,7 @@ describe("Playback session guard", () => {
       headers: { "CF-Connecting-IP": ip, "User-Agent": "HJ test browser" },
     });
     expect(blocked.status).toBe(429);
-    expect(blocked.headers.get("Retry-After")).toBe("60");
+    expect(blocked.headers.get("Retry-After")).toBe("120");
     await expect(blocked.json()).resolves.toMatchObject({ error: "ACTIVE_SESSION_LIMIT", maxSessions: 5 });
 
     const heartbeat = await request("/listener/heartbeat?kind=audio&messageId=700&sessionId=" + sessions[0].sessionId + "&listenerId=" + sessions[0].listenerId, {
