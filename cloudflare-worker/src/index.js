@@ -2775,7 +2775,8 @@ async function ensureMtprotoMediaCache(env, descriptor, expected, sourcePeerId, 
       if (ownsLock && coordinator && ownerToken) {
         await coordinator.releaseCacheFill({ ownerToken }).catch((error) => {
           logFailure("cache_fill_lock_release_failed", error, {
-            cacheKeyHash: await sha256Hex(descriptor.key),
+            kind: descriptor.kind,
+            messageId: descriptor.messageId,
           });
         });
       }
@@ -2890,7 +2891,7 @@ export async function serveMtprotoMediaFromR2(request, env, kind, messageId, sou
     );
   } catch (error) {
     const code = String(error?.code || "");
-    const status = code === "MTPROTO_CONFIG_MISSING" || code === "MTPROTO_SESSION_NOT_AUTHORIZED" ? 503
+    const status = code === "MTPROTO_CONFIG_MISSING" || code === "MTPROTO_SESSION_NOT_AUTHORIZED" || code === "MTPROTO_R2_CACHE_FILL_IN_PROGRESS" ? 503
       : code === "TELEGRAM_SOURCE_MESSAGE_NOT_FOUND" || code === "TELEGRAM_SOURCE_MEDIA_NOT_FOUND" ? 404
       : code === "TELEGRAM_SOURCE_METADATA_STALE" ? 409
       : code === "TELEGRAM_SOURCE_ACCESS_HASH_MISSING" ? 422
