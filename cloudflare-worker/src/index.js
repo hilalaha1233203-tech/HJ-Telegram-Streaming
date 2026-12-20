@@ -3123,6 +3123,7 @@ export async function serveMtprotoMediaFromR2(request, env, kind, messageId, sou
       "Cache-Control": "private, no-store",
     });
     applyCors(headers, origin, env);
+    applyPlaybackTraceHeaders(headers, playbackTraceId);
     return new Response(null, { status: 416, headers });
   }
 
@@ -3160,7 +3161,7 @@ export async function serveMtprotoMediaFromR2(request, env, kind, messageId, sou
         env,
       });
       applyPlaybackTraceHeaders(headers, playbackTraceId);
-      return new Response(null, { status: range.partial ? 206 : 200, headers });
+    return new Response(null, { status: range.partial ? 206 : 200, headers });
     }
 
     const object = await getCachedBody(bucket, descriptor.key, range);
@@ -3429,6 +3430,7 @@ async function streamSourcePinnedMediaDirect(request, env, kind, messageId, sour
         } catch (error) {
           logFailure("mtproto_direct_stream_failed", error, {
             requestId,
+            playbackTraceId,
             kind,
             messageId,
             sourcePeerId,
