@@ -3530,6 +3530,7 @@ const PLAYBACK_SESSION_LIMIT = 5;
 const PLAYBACK_SESSION_IDLE_TTL_MS = 60_000;
 const PLAYBACK_ABUSE_WINDOW_MS = 60_000;
 const PLAYBACK_ABUSE_FAILURE_LIMIT = 5;
+const PLAYBACK_START_BURST_LIMIT = 15;
 const PLAYBACK_COOLDOWN_MS = 60_000;
 
 function playbackGuardResponse(payload, status, origin, env, retryAfter = 0) {
@@ -3706,6 +3707,14 @@ export class PlaybackSessionGuard extends DurableObject {
           cooldown_until INTEGER NOT NULL
         )
       `);
+      ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS playback_device_start_rate (
+          device_hash TEXT PRIMARY KEY,
+          window_started_at INTEGER NOT NULL,
+          start_count INTEGER NOT NULL,
+          cooldown_until INTEGER NOT NULL
+        )
+      `);
     });
   }
 
@@ -3746,10 +3755,43 @@ export class PlaybackSessionGuard extends DurableObject {
     return { cooldownUntil, failures };
   }
 
+  async recordStartAttempt(deviceHash, now = Date.now()) {
+    const rows = this.ctx.storage.sql.exec(
+      "SELECT window_started_at, start_count, cooldown_until FROM playback_device_start_rate WHERE device_hash = ? LIMIT 1",
+      deviceHash
+    ).toArray();
+    const previous = rows[0] || null;
+    const existingCooldown = Number(previous?.cooldown_until || 0);
+    if (existingCooldown > now) return { cooldownUntil: existingCooldown, starts: Number(previous?.start_count || 0) };
+
+    let windowStartedAt = Number(previous?.window_started_at || 0);
+    let starts = Number(previous?.start_count || 0);
+    if (!windowStartedAt || now - windowStartedAt > PLAYBACK_ABUSE_WINDOW_MS) {
+      windowStartedAt = now;
+      starts = 0;
+    }
+    starts += 1;
+    const cooldownUntil = starts >= PLAYBACK_START_BURST_LIMIT ? now + PLAYBACK_COOLDOWN_MS : 0;
+    this.ctx.storage.sql.exec(
+      `INSERT INTO playback_device_start_rate (device_hash, window_started_at, start_count, cooldown_until)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(device_hash) DO UPDATE SET
+         window_started_at = excluded.window_started_at,
+         start_count = excluded.start_count,
+         cooldown_until = excluded.cooldown_until`,
+      deviceHash, windowStartedAt, starts, cooldownUntil
+    );
+    return { cooldownUntil, starts };
+  }
+
   async startSession({ sessionId, deviceHash, kind, messageId, now = Date.now(), maxSessions = PLAYBACK_SESSION_LIMIT, idleTtlMs = PLAYBACK_SESSION_IDLE_TTL_MS }) {
     const cooldown = await this.checkCooldown(deviceHash, now);
     if (cooldown.cooldownUntil > now) {
       return { ok: false, error: "DEVICE_COOLDOWN", retryAfterMs: cooldown.cooldownUntil - now };
+    }
+    const burst = await this.recordStartAttempt(deviceHash, now);
+    if (burst.cooldownUntil > now) {
+      return { ok: false, error: "DEVICE_COOLDOWN", retryAfterMs: burst.cooldownUntil - now };
     }
 
     this.ctx.storage.sql.exec("DELETE FROM playback_sessions WHERE expires_at <= ?", now);
