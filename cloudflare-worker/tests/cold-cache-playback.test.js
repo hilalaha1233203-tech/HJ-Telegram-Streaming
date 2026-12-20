@@ -71,6 +71,8 @@ describe("MTProto cold-cache playback", () => {
     expect(response.headers.get("X-HJ-Telegram-Source")).toBe("mtproto-channel");
     expect(response.headers.get("Content-Range")).toBe("bytes 0-7/8");
     expect(response.headers.get("Content-Length")).toBe("8");
+    expect(response.headers.get("X-HJ-Request-ID")).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(response.headers.get("Server-Timing")).toContain(response.headers.get("X-HJ-Request-ID"));
     expect(resolver).toHaveBeenCalledWith(expect.objectContaining({
       sourcePeerId: SOURCE_PEER_ID,
       sourceAccessHash: row.telegram_source_access_hash,
