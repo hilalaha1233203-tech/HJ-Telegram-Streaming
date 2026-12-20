@@ -26,6 +26,10 @@ const DEFAULT_ALLOWED_ORIGINS = [
 
 const CONTENT_TYPES = new Set(["audio", "video", "document"]);
 const MAX_R2_SINGLE_PUT_BYTES = (5 * 1024 * 1024 * 1024) - (5 * 1024 * 1024);
+const R2_CACHE_DEFAULT_MAX_BYTES = 8 * 1024 * 1024 * 1024;
+const R2_CACHE_EVICT_TARGET_RATIO = 0.85;
+const R2_CACHE_STREAM_LEASE_MS = 15 * 60 * 1000;
+const R2_CACHE_LRU_COORDINATOR_NAME = "cache:lru:v1";
 const mtprotoCacheFillPromises = new Map();
 const LISTENER_PATHS = new Set([
   "/listener/start",
@@ -1954,7 +1958,146 @@ function deterministicResponseEtag(descriptor, totalSize) {
   );
 }
 
-function r2ObjectResponse(
+function isLruManagedR2Key(key) {
+  const value = String(key || "");
+  return value.startsWith(MEDIA_CACHE_PREFIX + "media/") ||
+    value.startsWith(MEDIA_CACHE_PREFIX + "mtproto-media/") ||
+    value.startsWith(MEDIA_CACHE_PREFIX + "chunk/");
+}
+
+function r2CacheLruCoordinator(env) {
+  if (!env?.PLAYBACK_GUARD) return null;
+  const id = env.PLAYBACK_GUARD.idFromName(R2_CACHE_LRU_COORDINATOR_NAME);
+  return env.PLAYBACK_GUARD.get(id);
+}
+
+async function acquireR2StreamLease(env, descriptor, size) {
+  if (!isLruManagedR2Key(descriptor?.key)) return null;
+  const coordinator = r2CacheLruCoordinator(env);
+  if (!coordinator) return null;
+  const leaseId = crypto.randomUUID();
+  try {
+    const result = await coordinator.pinCacheObject({
+      key: descriptor.key,
+      size: Number(size) || Number(descriptor.size) || 0,
+      leaseId,
+      now: Date.now(),
+      leaseMs: R2_CACHE_STREAM_LEASE_MS,
+    });
+    if (!result?.ok) {
+      logEvent("r2_cache_stream_pin_skipped", {
+        kind: descriptor.kind,
+        messageId: descriptor.messageId,
+        reason: result?.error || "unknown",
+      });
+      return null;
+    }
+    return { coordinator, leaseId };
+  } catch (error) {
+    logFailure("r2_cache_stream_pin_failed", error, {
+      kind: descriptor.kind,
+      messageId: descriptor.messageId,
+    });
+    return null;
+  }
+}
+
+function leasedR2Body(body, lease) {
+  if (!lease || !body?.getReader) return body;
+  const reader = body.getReader();
+  let released = false;
+  const release = async () => {
+    if (released) return;
+    released = true;
+    await lease.coordinator.releaseCacheStream({ leaseId: lease.leaseId }).catch(() => {});
+  };
+  return new ReadableStream({
+    async pull(controller) {
+      try {
+        await lease.coordinator.renewCacheStream({
+          leaseId: lease.leaseId,
+          now: Date.now(),
+          leaseMs: R2_CACHE_STREAM_LEASE_MS,
+        }).catch(() => null);
+        const item = await reader.read();
+        if (item.done) {
+          controller.close();
+          await release();
+        } else {
+          controller.enqueue(item.value);
+        }
+      } catch (error) {
+        controller.error(error);
+        await release();
+      }
+    },
+    async cancel(reason) {
+      try { await reader.cancel(reason); } catch {}
+      await release();
+    },
+  });
+}
+
+async function enforceR2CacheLimit(env, bucket) {
+  const coordinator = r2CacheLruCoordinator(env);
+  if (!coordinator) return { skipped: true, reason: "PLAYBACK_GUARD_UNAVAILABLE" };
+  const configuredMax = Number(envString(env, "R2_CACHE_MAX_BYTES"));
+  const maxBytes = Number.isSafeInteger(configuredMax) && configuredMax > 0
+    ? configuredMax
+    : R2_CACHE_DEFAULT_MAX_BYTES;
+  const configuredTarget = Number(envString(env, "R2_CACHE_EVICT_TARGET_BYTES"));
+  const targetBytes = Number.isSafeInteger(configuredTarget) && configuredTarget >= 0
+    ? Math.min(configuredTarget, maxBytes)
+    : Math.floor(maxBytes * R2_CACHE_EVICT_TARGET_RATIO);
+
+  const items = [];
+  let cursor;
+  do {
+    const page = await bucket.list({ prefix: MEDIA_CACHE_PREFIX, limit: 1000, cursor });
+    for (const object of page.objects || []) {
+      if (!isLruManagedR2Key(object.key) || String(object.key).includes(".tmp-")) continue;
+      items.push({
+        key: String(object.key),
+        size: Number(object.size) || 0,
+        lastAccessAt: object.uploaded instanceof Date ? object.uploaded.getTime() : Date.parse(object.uploaded || "") || Date.now(),
+      });
+    }
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor);
+
+  const indexed = await coordinator.syncR2CacheIndex({ items, now: Date.now() });
+  if (indexed.totalBytes <= maxBytes) return { skipped: false, totalBytes: indexed.totalBytes, evicted: 0 };
+
+  const reservation = await coordinator.reserveR2CacheEvictions({ targetBytes, now: Date.now() });
+  let evicted = 0;
+  for (const candidate of reservation.candidates || []) {
+    try {
+      await bucket.delete(candidate.key);
+      await coordinator.finishR2CacheEviction({ key: candidate.key, deleted: true });
+      evicted += Number(candidate.size) || 0;
+      logEvent("r2_lru_eviction", {
+        cacheKeyHash: await sha256Hex(candidate.key),
+        size: Number(candidate.size) || 0,
+      });
+    } catch (error) {
+      await coordinator.finishR2CacheEviction({ key: candidate.key, deleted: false }).catch(() => {});
+      logFailure("r2_lru_eviction_failed", error, {
+        cacheKeyHash: await sha256Hex(candidate.key),
+      });
+    }
+  }
+  if (reservation.remainingBytes > targetBytes) {
+    logEvent("r2_lru_limit_partially_enforced", {
+      totalBytes: indexed.totalBytes,
+      remainingBytes: reservation.remainingBytes,
+      targetBytes,
+      activeStreamsProtected: true,
+    });
+  }
+  return { skipped: false, totalBytes: indexed.totalBytes, evicted };
+}
+
+async function r2ObjectResponse(
   object,
   range,
   descriptor,
@@ -2007,8 +2150,9 @@ function r2ObjectResponse(
     env,
   });
 
+  const lease = await acquireR2StreamLease(env, descriptor, object.size || totalSize);
   return new Response(
-    object.body,
+    leasedR2Body(object.body, lease),
     {
       status: range.partial ? 206 : 200,
       headers,
@@ -2056,7 +2200,7 @@ async function serveWholeMedia(
         messageId: descriptor.messageId,
       });
     } else {
-      return r2ObjectResponse(
+      return await r2ObjectResponse(
         object,
         range,
         descriptor,
@@ -2160,6 +2304,9 @@ async function serveWholeMedia(
     );
   }
 
+  await enforceR2CacheLimit(env, bucket).catch((error) => {
+    logFailure("r2_lru_enforcement_failed", error, { phase: "whole-media-cache" });
+  });
   const object = await getCachedBody(
     bucket,
     descriptor.key,
@@ -2174,7 +2321,7 @@ async function serveWholeMedia(
     );
   }
 
-  return r2ObjectResponse(
+  return await r2ObjectResponse(
     object,
     range,
     descriptor,
@@ -2261,6 +2408,9 @@ async function ensureChunkCached(
     );
   }
 
+  await enforceR2CacheLimit(env, bucket).catch((error) => {
+    logFailure("r2_lru_enforcement_failed", error, { phase: "chunk-cache" });
+  });
   return {
     hit: false,
     expected,
@@ -2897,7 +3047,7 @@ export async function serveMtprotoMediaFromR2(request, env, kind, messageId, sou
 
     const object = await getCachedBody(bucket, descriptor.key, range);
     if (object?.body) {
-      return r2ObjectResponse(
+      return await r2ObjectResponse(
         object, range, descriptor, descriptor.size, origin, env, false, "r2-cache", descriptor.filename
       );
     }
@@ -2957,12 +3107,15 @@ export async function serveMtprotoMediaFromR2(request, env, kind, messageId, sou
     return mediaError(status, code || "MTPROTO_R2_CACHE_FILL_FAILED", origin, env, detail);
   }
 
+  await enforceR2CacheLimit(env, bucket).catch((error) => {
+    logFailure("r2_lru_enforcement_failed", error, { phase: "mtproto-cache" });
+  });
   const finalCache = await getValidatedCache(bucket, descriptor, expected).catch(() => ({ hit: false }));
   if (!finalCache.hit) return mediaError(502, "MTPROTO_R2_CACHE_WRITE_UNVERIFIED", origin, env);
   const object = await getCachedBody(bucket, descriptor.key, range);
   if (!object?.body) return mediaError(502, "MTPROTO_R2_CACHE_READ_FAILED", origin, env);
 
-  return r2ObjectResponse(
+  return await r2ObjectResponse(
     object, range, descriptor, descriptor.size, origin, env, false, "r2-cache", descriptor.filename
   );
 }
@@ -3783,6 +3936,23 @@ export class PlaybackSessionGuard extends DurableObject {
           cooldown_until INTEGER NOT NULL
         )
       `);
+      ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS r2_cache_objects (
+          cache_key TEXT PRIMARY KEY,
+          size_bytes INTEGER NOT NULL,
+          last_access_at INTEGER NOT NULL,
+          evicting INTEGER NOT NULL DEFAULT 0
+        )
+      `);
+      ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS r2_cache_lru_idx ON r2_cache_objects(evicting, last_access_at)");
+      ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS r2_cache_stream_leases (
+          lease_id TEXT PRIMARY KEY,
+          cache_key TEXT NOT NULL,
+          expires_at INTEGER NOT NULL
+        )
+      `);
+      ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS r2_cache_stream_lease_idx ON r2_cache_stream_leases(cache_key, expires_at)");
     });
   }
 
@@ -3987,6 +4157,119 @@ export class PlaybackSessionGuard extends DurableObject {
     );
     const rows = this.ctx.storage.sql.exec("SELECT changes() AS changed").toArray();
     return { released: Number(rows[0]?.changed || 0) === 1 };
+  }
+
+  async syncR2CacheIndex({ items = [], now = Date.now() }) {
+    const normalized = Array.isArray(items) ? items : [];
+    const keys = new Set(normalized.map((item) => String(item?.key || "")).filter(Boolean));
+    for (const item of normalized) {
+      const key = String(item?.key || "");
+      const size = Number(item?.size);
+      const accessedAt = Number(item?.lastAccessAt) || now;
+      if (!key || !Number.isSafeInteger(size) || size < 0) continue;
+      this.ctx.storage.sql.exec(
+        `INSERT INTO r2_cache_objects (cache_key, size_bytes, last_access_at, evicting)
+         VALUES (?, ?, ?, 0)
+         ON CONFLICT(cache_key) DO UPDATE SET
+           size_bytes = excluded.size_bytes,
+           last_access_at = MAX(r2_cache_objects.last_access_at, excluded.last_access_at)`,
+        key, size, accessedAt
+      );
+    }
+    const known = this.ctx.storage.sql.exec("SELECT cache_key, evicting FROM r2_cache_objects").toArray();
+    for (const row of known) {
+      const key = String(row.cache_key || "");
+      if (!keys.has(key) && Number(row.evicting || 0) === 0) {
+        this.ctx.storage.sql.exec("DELETE FROM r2_cache_objects WHERE cache_key = ?", key);
+      }
+    }
+    this.ctx.storage.sql.exec("DELETE FROM r2_cache_stream_leases WHERE expires_at <= ?", now);
+    const total = this.ctx.storage.sql.exec("SELECT COALESCE(SUM(size_bytes), 0) AS total_bytes FROM r2_cache_objects").toArray()[0];
+    return { indexed: keys.size, totalBytes: Number(total?.total_bytes || 0) };
+  }
+
+  async pinCacheObject({ key, size, leaseId, now = Date.now(), leaseMs = R2_CACHE_STREAM_LEASE_MS }) {
+    const cacheKey = String(key || "");
+    const token = String(leaseId || "");
+    const bytes = Number(size);
+    if (!cacheKey || !token || !Number.isSafeInteger(bytes) || bytes < 0) return { ok: false, error: "INVALID_CACHE_LEASE" };
+    const existing = this.ctx.storage.sql.exec(
+      "SELECT evicting FROM r2_cache_objects WHERE cache_key = ? LIMIT 1",
+      cacheKey
+    ).toArray()[0];
+    if (Number(existing?.evicting || 0) === 1) return { ok: false, error: "CACHE_OBJECT_EVICTING" };
+    this.ctx.storage.sql.exec(
+      `INSERT INTO r2_cache_objects (cache_key, size_bytes, last_access_at, evicting)
+       VALUES (?, ?, ?, 0)
+       ON CONFLICT(cache_key) DO UPDATE SET
+         size_bytes = excluded.size_bytes,
+         last_access_at = excluded.last_access_at`,
+      cacheKey, bytes, now
+    );
+    const expiresAt = now + Math.max(30_000, Number(leaseMs) || R2_CACHE_STREAM_LEASE_MS);
+    this.ctx.storage.sql.exec(
+      "INSERT OR REPLACE INTO r2_cache_stream_leases (lease_id, cache_key, expires_at) VALUES (?, ?, ?)",
+      token, cacheKey, expiresAt
+    );
+    return { ok: true, expiresAt };
+  }
+
+  async renewCacheStream({ leaseId, now = Date.now(), leaseMs = R2_CACHE_STREAM_LEASE_MS }) {
+    const expiresAt = now + Math.max(30_000, Number(leaseMs) || R2_CACHE_STREAM_LEASE_MS);
+    this.ctx.storage.sql.exec(
+      "UPDATE r2_cache_stream_leases SET expires_at = ? WHERE lease_id = ?",
+      expiresAt, String(leaseId || "")
+    );
+    const rows = this.ctx.storage.sql.exec("SELECT changes() AS changed").toArray();
+    return { renewed: Number(rows[0]?.changed || 0) === 1, expiresAt };
+  }
+
+  async releaseCacheStream({ leaseId }) {
+    this.ctx.storage.sql.exec("DELETE FROM r2_cache_stream_leases WHERE lease_id = ?", String(leaseId || ""));
+    const rows = this.ctx.storage.sql.exec("SELECT changes() AS changed").toArray();
+    return { released: Number(rows[0]?.changed || 0) === 1 };
+  }
+
+  async reserveR2CacheEvictions({ targetBytes, now = Date.now() }) {
+    const target = Math.max(0, Number(targetBytes) || 0);
+    this.ctx.storage.sql.exec("DELETE FROM r2_cache_stream_leases WHERE expires_at <= ?", now);
+    let total = Number(this.ctx.storage.sql.exec(
+      "SELECT COALESCE(SUM(size_bytes), 0) AS total_bytes FROM r2_cache_objects"
+    ).toArray()[0]?.total_bytes || 0);
+    const rows = this.ctx.storage.sql.exec(
+      `SELECT o.cache_key, o.size_bytes
+       FROM r2_cache_objects o
+       WHERE o.evicting = 0
+         AND NOT EXISTS (
+           SELECT 1 FROM r2_cache_stream_leases l
+           WHERE l.cache_key = o.cache_key AND l.expires_at > ?
+         )
+       ORDER BY o.last_access_at ASC, o.cache_key ASC`,
+      now
+    ).toArray();
+    const candidates = [];
+    for (const row of rows) {
+      if (total <= target) break;
+      const key = String(row.cache_key || "");
+      const size = Number(row.size_bytes || 0);
+      this.ctx.storage.sql.exec("UPDATE r2_cache_objects SET evicting = 1 WHERE cache_key = ? AND evicting = 0", key);
+      const changed = Number(this.ctx.storage.sql.exec("SELECT changes() AS changed").toArray()[0]?.changed || 0);
+      if (!changed) continue;
+      candidates.push({ key, size });
+      total = Math.max(0, total - size);
+    }
+    return { candidates, remainingBytes: total, targetBytes: target };
+  }
+
+  async finishR2CacheEviction({ key, deleted }) {
+    const cacheKey = String(key || "");
+    if (deleted) {
+      this.ctx.storage.sql.exec("DELETE FROM r2_cache_objects WHERE cache_key = ?", cacheKey);
+      this.ctx.storage.sql.exec("DELETE FROM r2_cache_stream_leases WHERE cache_key = ?", cacheKey);
+    } else {
+      this.ctx.storage.sql.exec("UPDATE r2_cache_objects SET evicting = 0 WHERE cache_key = ?", cacheKey);
+    }
+    return { ok: true };
   }
 }
 
