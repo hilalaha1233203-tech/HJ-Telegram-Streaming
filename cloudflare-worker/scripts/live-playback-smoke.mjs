@@ -2,15 +2,15 @@ const workerBase = (process.env.HJ_STREAMING_WORKER_URL || 'https://hj-telegram-
 const sourcePeerId = process.env.HJ_SMOKE_SOURCE_PEER_ID || '-1004407564857'
 const origin = 'https://hj-groups-web.pages.dev'
 const defaultFixtures = [
-  { messageId: 23, fileSize: 17873871, ranges: ['bytes=0-0'] },
-  { messageId: 25, fileSize: 20952828, ranges: ['bytes=0-0', 'bytes=1048576-1048576'] },
-  { messageId: 29, fileSize: 18291161, ranges: ['bytes=0-0'] },
+  { messageId: 23, fileSize: 17873871, ranges: ['bytes=0-262143'] },
+  { messageId: 25, fileSize: 20952828, ranges: ['bytes=0-1048575', 'bytes=1048576-2097151'] },
+  { messageId: 29, fileSize: 18291161, ranges: ['bytes=0-262143'] },
 ]
 const fixtures = process.env.HJ_SMOKE_MESSAGE_ID
   ? [{
       messageId: Number(process.env.HJ_SMOKE_MESSAGE_ID),
       fileSize: Number(process.env.HJ_SMOKE_FILE_SIZE),
-      ranges: ['bytes=0-0', 'bytes=1048576-1048576'],
+      ranges: ['bytes=0-1048575', 'bytes=1048576-2097151'],
     }]
   : defaultFixtures
 
@@ -42,8 +42,12 @@ for (const fixture of fixtures) {
     const requestId = response.headers.get('x-hj-request-id') || ''
     const serverTiming = response.headers.get('server-timing') || ''
     const expose = response.headers.get('access-control-expose-headers') || ''
-    const start = range.match(/^bytes=(\d+)-/)?.[1]
-    const expectedRange = `bytes ${start}-${start}/${fileSize}`
+    const parsedRange = range.match(/^bytes=(\d+)-(\d+)$/)
+    if (!parsedRange) throw new Error(`Invalid smoke range: ${range}`)
+    const start = Number(parsedRange[1])
+    const end = Number(parsedRange[2])
+    const expectedLength = end - start + 1
+    const expectedRange = `bytes ${start}-${end}/${fileSize}`
     const declaredLength = response.headers.get('content-length')
 
     console.log(JSON.stringify({
@@ -64,8 +68,8 @@ for (const fixture of fixtures) {
       throw new Error(`Production media range returned HTTP ${response.status}: ${new TextDecoder().decode(bytes).slice(0, 240)}`)
     }
     if (contentRange !== expectedRange) throw new Error(`Unexpected Content-Range for message ${messageId}: ${contentRange}`)
-    if ((declaredLength !== null && declaredLength !== '1') || bytes.byteLength !== 1) {
-      throw new Error(`Expected exactly one media byte for message ${messageId}; received ${bytes.byteLength} (Content-Length: ${declaredLength || 'not declared'}).`)
+    if ((declaredLength !== null && Number(declaredLength) !== expectedLength) || bytes.byteLength !== expectedLength) {
+      throw new Error(`Expected ${expectedLength} media bytes for message ${messageId}; received ${bytes.byteLength} (Content-Length: ${declaredLength || 'not declared'}).`)
     }
     if (source !== 'mtproto-channel') {
       throw new Error(`Expected a cold-cache MTProto direct stream for message ${messageId}; received ${source || 'no source header'}.`)
