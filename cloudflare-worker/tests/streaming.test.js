@@ -1856,6 +1856,51 @@ describe("Playback session guard", () => {
     expect(otherDevice.status).toBe(200);
   });
 
+  it("evicts the oldest idle lease before rejecting a sixth playback session", async () => {
+    const guardName = "playback-idle-eviction-test-" + crypto.randomUUID();
+    const guard = env.PLAYBACK_GUARD.get(env.PLAYBACK_GUARD.idFromName(guardName));
+    const first = await guard.startSession({
+      sessionId: "old-idle-session",
+      deviceHash: "old-idle-device",
+      kind: "audio",
+      messageId: 1,
+      now: 1_000,
+      maxSessions: 5,
+      idleTtlMs: 120_000,
+    });
+    expect(first.ok).toBe(true);
+
+    for (let index = 1; index < 5; index += 1) {
+      const active = await guard.startSession({
+        sessionId: "active-session-" + index,
+        deviceHash: "active-device-" + index,
+        kind: "audio",
+        messageId: index + 1,
+        now: 50_000 + index,
+        maxSessions: 5,
+        idleTtlMs: 120_000,
+      });
+      expect(active.ok).toBe(true);
+    }
+
+    const sixth = await guard.startSession({
+      sessionId: "sixth-session",
+      deviceHash: "sixth-device",
+      kind: "audio",
+      messageId: 6,
+      now: 102_000,
+      maxSessions: 5,
+      idleTtlMs: 120_000,
+    });
+    expect(sixth).toMatchObject({ ok: true, activeSessions: 5 });
+    await expect(guard.heartbeat({
+      sessionId: "old-idle-session",
+      deviceHash: "old-idle-device",
+      now: 102_001,
+      idleTtlMs: 120_000,
+    })).resolves.toMatchObject({ ok: false });
+  });
+
   it("cools down only a device that opens an abnormal burst of playback sessions", async () => {
     const guardName = "playback-burst-test-" + crypto.randomUUID();
     const guard = env.PLAYBACK_GUARD.get(env.PLAYBACK_GUARD.idFromName(guardName));
