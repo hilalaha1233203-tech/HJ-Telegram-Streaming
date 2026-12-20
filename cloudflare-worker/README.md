@@ -8,7 +8,7 @@ Browser -> Cloudflare Worker -> access/ticket check -> validated R2 range hit OR
 
 **Current production behavior (2026-12-20):** Episodes with immutable Telegram channel mappings use the Worker MTProto path. A validated R2 hit is served from R2 with byte-range support. On a cold R2 miss, the Worker streams the requested range directly from the pinned Telegram message; it does not wait for a full-file download and R2 promotion before playback starts. Legacy Bot API file-ID routes remain available for records that do not use the pinned-channel mapping.
 
-Cold-cache direct responses also include `X-HJ-Request-ID` and a `Server-Timing: hj` value. The website's support report can capture this correlation ID so the matching Worker log event can be found without exposing Telegram access hashes or session data.
+Cold-cache direct responses include `X-HJ-Request-ID` and `Server-Timing: hj`. Because a browser may keep a media response open while playback is active, the site also sends a validated `hj_trace_id` query parameter. The Worker echoes it as `X-HJ-Playback-Trace-ID` and attaches `playbackTraceId` to direct-stream/R2 log events. The support report captures this client trace ID immediately, so support can correlate every range request without exposing Telegram access hashes, tickets, or session data.
 
 The root `server.js` Node implementation is not the website runtime. The Cloudflare Worker has its own MTProto implementation in `cloudflare-worker/src/mtproto-channel.js` and `cloudflare-worker/src/index.js`.
 ## Production routes

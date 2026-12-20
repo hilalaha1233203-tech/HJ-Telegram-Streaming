@@ -5,7 +5,8 @@
   "compatibility_date": "2026-10-06",
   "compatibility_flags": ["nodejs_compat"],
   "observability": {
-    "enabled": true
+    "enabled": true,
+    "redact_query_string": true
   },
   "vars": {
     "SUPABASE_URL": "https://yajkfglagnyvenddyvok.supabase.co",
