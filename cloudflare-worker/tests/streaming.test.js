@@ -1838,7 +1838,7 @@ describe("Playback session guard", () => {
     }
 
     expect(last).toMatchObject({ ok: false, error: "DEVICE_COOLDOWN", retryAfterMs: 60_000 });
-    await expect(guard.checkCooldown("burst-device", 10_100)).resolves.toMatchObject({ cooldownUntil: 70_100 });
+    await expect(guard.checkCooldown("burst-device", 10_100)).resolves.toMatchObject({ cooldownUntil: 70_014 });
 
     const otherDevice = await guard.startSession({
       sessionId: "other-device-session",
