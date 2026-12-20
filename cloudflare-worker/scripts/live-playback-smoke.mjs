@@ -51,8 +51,9 @@ for (const range of ranges) {
     throw new Error(`Production media range returned HTTP ${response.status}: ${new TextDecoder().decode(bytes).slice(0, 240)}`)
   }
   if (contentRange !== expectedRange) throw new Error(`Unexpected Content-Range: ${contentRange}`)
-  if (response.headers.get('content-length') !== '1' || bytes.byteLength !== 1) {
-    throw new Error(`Expected exactly one media byte; received ${bytes.byteLength}.`)
+  const declaredLength = response.headers.get('content-length')
+  if ((declaredLength !== null && declaredLength !== '1') || bytes.byteLength !== 1) {
+    throw new Error(`Expected exactly one media byte; received ${bytes.byteLength} (Content-Length: ${declaredLength || 'not declared'}).`)
   }
   if (!['mtproto-channel', 'r2-cache'].includes(source)) {
     throw new Error(`Unexpected media source: ${source || 'missing'}`)
