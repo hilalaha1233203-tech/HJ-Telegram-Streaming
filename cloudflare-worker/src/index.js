@@ -2057,7 +2057,7 @@ function leasedR2Body(body, lease) {
   });
 }
 
-async function enforceR2CacheLimit(env, bucket) {
+async function enforceR2CacheLimit(env, bucket, freshObject = null) {
   const coordinator = r2CacheLruCoordinator(env);
   if (!coordinator) return { skipped: true, reason: "PLAYBACK_GUARD_UNAVAILABLE" };
   const configuredMax = Number(envString(env, "R2_CACHE_MAX_BYTES"));
@@ -2069,6 +2069,18 @@ async function enforceR2CacheLimit(env, bucket) {
   const targetBytes = Number.isSafeInteger(configuredTarget) && configuredTarget >= 0
     ? Math.min(configuredTarget, maxBytes)
     : Math.floor(maxBytes * R2_CACHE_EVICT_TARGET_RATIO);
+
+  if (freshObject?.key && Number.isSafeInteger(Number(freshObject.size))) {
+    await coordinator.recordR2CacheObject({
+      key: freshObject.key,
+      size: Number(freshObject.size),
+      now: Date.now(),
+    }).catch(() => null);
+  }
+  const currentStats = await coordinator.getR2CacheStats();
+  if (currentStats.indexInitialized && currentStats.totalBytes <= maxBytes) {
+    return { skipped: false, totalBytes: currentStats.totalBytes, evicted: 0 };
+  }
 
   const items = [];
   let cursor;
@@ -2324,7 +2336,7 @@ async function serveWholeMedia(
     );
   }
 
-  await enforceR2CacheLimit(env, bucket).catch((error) => {
+  await enforceR2CacheLimit(env, bucket, { key: descriptor.key, size: descriptor.size }).catch((error) => {
     logFailure("r2_lru_enforcement_failed", error, { phase: "whole-media-cache" });
   });
   const object = await getCachedBody(
@@ -3160,7 +3172,7 @@ export async function serveMtprotoMediaFromR2(request, env, kind, messageId, sou
     return mediaError(status, code || "MTPROTO_R2_CACHE_FILL_FAILED", origin, env, detail);
   }
 
-  await enforceR2CacheLimit(env, bucket).catch((error) => {
+  await enforceR2CacheLimit(env, bucket, { key: descriptor.key, size: descriptor.size }).catch((error) => {
     logFailure("r2_lru_enforcement_failed", error, { phase: "mtproto-cache" });
   });
   const finalCache = await getValidatedCache(bucket, descriptor, expected).catch(() => ({ hit: false }));
@@ -4252,6 +4264,39 @@ export class PlaybackSessionGuard extends DurableObject {
     this.ctx.storage.sql.exec("UPDATE r2_cache_state SET index_initialized = 1 WHERE id = 1");
     const total = this.ctx.storage.sql.exec("SELECT COALESCE(SUM(size_bytes), 0) AS total_bytes FROM r2_cache_objects").toArray()[0];
     return { indexed: keys.size, totalBytes: Number(total?.total_bytes || 0), indexInitialized: true };
+  }
+
+  async getR2CacheStats() {
+    const total = this.ctx.storage.sql.exec("SELECT COALESCE(SUM(size_bytes), 0) AS total_bytes FROM r2_cache_objects").toArray()[0];
+    const state = this.ctx.storage.sql.exec("SELECT index_initialized FROM r2_cache_state WHERE id = 1 LIMIT 1").toArray()[0];
+    return {
+      totalBytes: Number(total?.total_bytes || 0),
+      indexInitialized: Number(state?.index_initialized || 0) === 1,
+    };
+  }
+
+  async recordR2CacheObject({ key, size, now = Date.now() }) {
+    const cacheKey = String(key || "");
+    const bytes = Number(size);
+    if (!cacheKey || !Number.isSafeInteger(bytes) || bytes < 0) return { ok: false, error: "INVALID_CACHE_OBJECT" };
+    this.ctx.storage.sql.exec(
+      "UPDATE r2_cache_objects SET evicting = 0, evicting_until = 0 WHERE cache_key = ? AND evicting = 1 AND evicting_until <= ?",
+      cacheKey, now
+    );
+    const existing = this.ctx.storage.sql.exec(
+      "SELECT evicting FROM r2_cache_objects WHERE cache_key = ? LIMIT 1",
+      cacheKey
+    ).toArray()[0];
+    if (Number(existing?.evicting || 0) === 1) return { ok: false, error: "CACHE_OBJECT_EVICTING" };
+    this.ctx.storage.sql.exec(
+      `INSERT INTO r2_cache_objects (cache_key, size_bytes, last_access_at, evicting, evicting_until)
+       VALUES (?, ?, ?, 0, 0)
+       ON CONFLICT(cache_key) DO UPDATE SET
+         size_bytes = excluded.size_bytes,
+         last_access_at = MAX(r2_cache_objects.last_access_at, excluded.last_access_at)`,
+      cacheKey, bytes, now
+    );
+    return { ok: true, ...(await this.getR2CacheStats()) };
   }
 
   async pinCacheObject({ key, size, leaseId, now = Date.now(), leaseMs = R2_CACHE_STREAM_LEASE_MS }) {
