@@ -2726,7 +2726,60 @@ async function ensureMtprotoMediaCache(env, descriptor, expected, sourcePeerId, 
   const fillPromise = (async () => {
     const existing = await getValidatedCache(bucket, descriptor, expected);
     if (existing.hit) return;
-    await fillMtprotoMediaCache(env, descriptor, expected, sourcePeerId, sourceAccessHash, resolveSourceMessage);
+
+    let coordinator = null;
+    let ownerToken = "";
+    let ownsLock = false;
+    if (env?.PLAYBACK_GUARD) {
+      const cacheKeyHash = await sha256Hex(descriptor.key);
+      const coordinatorId = env.PLAYBACK_GUARD.idFromName("cache:" + cacheKeyHash);
+      coordinator = env.PLAYBACK_GUARD.get(coordinatorId);
+      ownerToken = crypto.randomUUID();
+      const lock = await coordinator.acquireCacheFill({
+        ownerToken,
+        now: Date.now(),
+        leaseMs: 600_000,
+      });
+      ownsLock = Boolean(lock?.acquired);
+
+      if (!ownsLock) {
+        // Another Worker isolate owns the source fetch. Wait for its validated R2 object
+        // rather than opening a second MTProto connection for the same media.
+        const waitUntil = Date.now() + 15_000;
+        while (Date.now() < waitUntil) {
+          await new Promise((resolve) => setTimeout(resolve, 250));
+          const current = await bucket.head(descriptor.key);
+          if (validateCacheObject(current, expected).ok) return;
+        }
+
+        const retryLock = await coordinator.acquireCacheFill({
+          ownerToken,
+          now: Date.now(),
+          leaseMs: 600_000,
+        });
+        ownsLock = Boolean(retryLock?.acquired);
+        if (!ownsLock) {
+          throw Object.assign(
+            new Error("Another Worker isolate is still filling this Telegram media cache."),
+            { code: "MTPROTO_R2_CACHE_FILL_IN_PROGRESS" }
+          );
+        }
+      }
+    }
+
+    try {
+      const rechecked = await getValidatedCache(bucket, descriptor, expected);
+      if (rechecked.hit) return;
+      await fillMtprotoMediaCache(env, descriptor, expected, sourcePeerId, sourceAccessHash, resolveSourceMessage);
+    } finally {
+      if (ownsLock && coordinator && ownerToken) {
+        await coordinator.releaseCacheFill({ ownerToken }).catch((error) => {
+          logFailure("cache_fill_lock_release_failed", error, {
+            cacheKeyHash: await sha256Hex(descriptor.key),
+          });
+        });
+      }
+    }
   })();
   mtprotoCacheFillPromises.set(descriptor.key, fillPromise);
 
@@ -3494,7 +3547,7 @@ async function getPlaybackGuard(env, request) {
     });
   }
   const ipHash = await sha256Hex(ip);
-  const id = env.PLAYBACK_GUARD.idFromName(ipHash);
+  const id = env.PLAYBACK_GUARD.idFromName("ip:" + ipHash);
   return env.PLAYBACK_GUARD.get(id);
 }
 
@@ -3636,6 +3689,13 @@ export class PlaybackSessionGuard extends DurableObject {
       `);
       ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS playback_sessions_expiry_idx ON playback_sessions(expires_at)");
       ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS playback_cache_fill_lock (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          owner_token TEXT NOT NULL,
+          expires_at INTEGER NOT NULL
+        )
+      `);
+      ctx.storage.sql.exec(`
         CREATE TABLE IF NOT EXISTS playback_device_abuse (
           device_hash TEXT PRIMARY KEY,
           window_started_at INTEGER NOT NULL,
@@ -3729,6 +3789,32 @@ export class PlaybackSessionGuard extends DurableObject {
     this.ctx.storage.sql.exec(
       "DELETE FROM playback_sessions WHERE session_id = ? AND device_hash = ?",
       sessionId, deviceHash
+    );
+    const rows = this.ctx.storage.sql.exec("SELECT changes() AS changed").toArray();
+    return { released: Number(rows[0]?.changed || 0) === 1 };
+  }
+
+  async acquireCacheFill({ ownerToken, now = Date.now(), leaseMs = 600_000 }) {
+    this.ctx.storage.sql.exec("DELETE FROM playback_cache_fill_lock WHERE expires_at <= ?", now);
+    const existing = this.ctx.storage.sql.exec(
+      "SELECT owner_token, expires_at FROM playback_cache_fill_lock WHERE id = 1 LIMIT 1"
+    ).toArray()[0];
+    if (existing && Number(existing.expires_at) > now && String(existing.owner_token) !== String(ownerToken)) {
+      return { acquired: false, retryAfterMs: Number(existing.expires_at) - now };
+    }
+    this.ctx.storage.sql.exec(
+      `INSERT INTO playback_cache_fill_lock (id, owner_token, expires_at)
+       VALUES (1, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET owner_token = excluded.owner_token, expires_at = excluded.expires_at`,
+      ownerToken, now + leaseMs
+    );
+    return { acquired: true, expiresAt: now + leaseMs };
+  }
+
+  async releaseCacheFill({ ownerToken }) {
+    this.ctx.storage.sql.exec(
+      "DELETE FROM playback_cache_fill_lock WHERE id = 1 AND owner_token = ?",
+      ownerToken
     );
     const rows = this.ctx.storage.sql.exec("SELECT changes() AS changed").toArray();
     return { released: Number(rows[0]?.changed || 0) === 1 };
