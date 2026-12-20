@@ -41,8 +41,10 @@ function makeResolver({ messageId = 910001, actualMessageId = messageId, fileSiz
   return { resolver, iterDownload, bytes };
 }
 
-function makeRequest(messageId, range = "bytes=0-7") {
-  return new Request("https://hj-telegram-streaming.workers.dev/audio/message/" + messageId, {
+function makeRequest(messageId, range = "bytes=0-7", traceId = null) {
+  const url = new URL("https://hj-telegram-streaming.workers.dev/audio/message/" + messageId);
+  if (traceId) url.searchParams.set("hj_trace_id", traceId);
+  return new Request(url.toString(), {
     method: "GET",
     headers: {
       Origin: ORIGIN,
@@ -79,6 +81,27 @@ describe("MTProto cold-cache playback", () => {
       messageId,
     }));
     expect(iterDownload).toHaveBeenCalledTimes(1);
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
+  });
+
+  it("echoes the validated client playback trace ID on a cold direct stream", async () => {
+    const messageId = 910005;
+    const traceId = "hj-playback-trace-1234567890";
+    const { resolver, bytes } = makeResolver({ messageId });
+    const response = await serveMtprotoMediaFromR2(
+      makeRequest(messageId, "bytes=0-7", traceId),
+      env,
+      "audio",
+      messageId,
+      SOURCE_PEER_ID,
+      makePolicyRow(),
+      ORIGIN,
+      resolver,
+    );
+
+    expect(response.status).toBe(206);
+    expect(response.headers.get("X-HJ-Playback-Trace-ID")).toBe(traceId);
+    expect(response.headers.get("Access-Control-Expose-Headers")).toContain("X-HJ-Playback-Trace-ID");
     expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
   });
 
