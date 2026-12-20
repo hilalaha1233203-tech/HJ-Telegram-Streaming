@@ -1819,6 +1819,38 @@ describe("Playback session guard", () => {
     expect(otherDevice.status).toBe(200);
   });
 
+  it("cools down only a device that opens an abnormal burst of playback sessions", async () => {
+    const guardName = "playback-burst-test-" + crypto.randomUUID();
+    const guard = env.PLAYBACK_GUARD.get(env.PLAYBACK_GUARD.idFromName(guardName));
+    let last;
+
+    for (let index = 0; index < 15; index += 1) {
+      last = await guard.startSession({
+        sessionId: "burst-session-" + index,
+        deviceHash: "burst-device",
+        kind: "audio",
+        messageId: 1_000 + index,
+        now: 10_000 + index,
+        maxSessions: 5,
+        idleTtlMs: 60_000,
+      });
+      if (index < 14) expect(last.ok).toBe(true);
+    }
+
+    expect(last).toMatchObject({ ok: false, error: "DEVICE_COOLDOWN", retryAfterMs: 60_000 });
+
+    const otherDevice = await guard.startSession({
+      sessionId: "other-device-session",
+      deviceHash: "unaffected-device",
+      kind: "audio",
+      messageId: 2_000,
+      now: 10_100,
+      maxSessions: 5,
+      idleTtlMs: 60_000,
+    });
+    expect(otherDevice.ok).toBe(true);
+  });
+
   it("requires the Cloudflare client IP rather than sharing an unknown-IP bucket", async () => {
     const response = await request("/listener/start?kind=audio&messageId=902&listenerId=device-no-ip-00001", {
       method: "POST",
