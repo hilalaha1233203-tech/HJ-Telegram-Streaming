@@ -2045,7 +2045,8 @@ async function enforceR2CacheLimit(env, bucket) {
   const maxBytes = Number.isSafeInteger(configuredMax) && configuredMax > 0
     ? configuredMax
     : R2_CACHE_DEFAULT_MAX_BYTES;
-  const configuredTarget = Number(envString(env, "R2_CACHE_EVICT_TARGET_BYTES"));
+  const targetRaw = envString(env, "R2_CACHE_EVICT_TARGET_BYTES");
+  const configuredTarget = targetRaw ? Number(targetRaw) : Number.NaN;
   const targetBytes = Number.isSafeInteger(configuredTarget) && configuredTarget >= 0
     ? Math.min(configuredTarget, maxBytes)
     : Math.floor(maxBytes * R2_CACHE_EVICT_TARGET_RATIO);
