@@ -31,7 +31,7 @@ jobs:
         with:
           node-version: 22
       - name: Install Worker dependencies
-        run: npm install --no-audit --no-fund
+        run: npm install --no-package-lock --no-audit --no-fund
       - name: Worker unit tests
         run: npm test
       - name: Cloudflare Worker bundle dry-run
