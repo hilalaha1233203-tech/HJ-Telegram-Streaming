@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { env } from "cloudflare:workers";
+import { inferMimeType } from "../src/pure.js";
 import worker, {
   buildMediaDescriptor,
   buildChunkDescriptor,
@@ -1787,6 +1788,15 @@ describe("Playback session guard", () => {
   });
 });
 
+
+describe("Telegram document MIME inference", () => {
+  it("preserves PDF and EPUB content types for Telegram documents", () => {
+    const pdf = { attributes: [{ className: "DocumentAttributeFilename", fileName: "story.pdf" }] };
+    const epub = { attributes: [{ className: "DocumentAttributeFilename", fileName: "story.epub" }] };
+    expect(inferMimeType(pdf, "document")).toBe("application/pdf");
+    expect(inferMimeType(epub, "document")).toBe("application/epub+zip");
+  });
+});
 
 describe("Cross-isolate cache fill coordination", () => {
   it("allows only one Worker isolate to own a cache-fill lock at a time", async () => {
