@@ -3584,6 +3584,7 @@ async function handleMediaTicket(
 
 const PLAYBACK_SESSION_LIMIT = 5;
 const PLAYBACK_SESSION_IDLE_TTL_MS = 120_000;
+const PLAYBACK_SESSION_IDLE_EVICT_MS = 100_000;
 const PLAYBACK_ABUSE_WINDOW_MS = 60_000;
 const PLAYBACK_ABUSE_FAILURE_LIMIT = 5;
 const PLAYBACK_START_BURST_LIMIT = 15;
@@ -3909,11 +3910,13 @@ export class PlaybackSessionGuard extends DurableObject {
     // One active slot per browser/device identity; restarting playback replaces its old lease.
     this.ctx.storage.sql.exec("DELETE FROM playback_sessions WHERE device_hash = ?", deviceHash);
 
-    const oldest = this.ctx.storage.sql.exec(
-      "SELECT session_id, last_seen_at FROM playback_sessions ORDER BY last_seen_at ASC LIMIT 1"
+    const oldestIdle = this.ctx.storage.sql.exec(
+      "SELECT session_id FROM playback_sessions WHERE expires_at > ? AND last_seen_at <= ? ORDER BY last_seen_at ASC LIMIT 1",
+      now,
+      now - PLAYBACK_SESSION_IDLE_EVICT_MS
     ).toArray()[0];
-    if (oldest && now - Number(oldest.last_seen_at) >= idleTtlMs) {
-      this.ctx.storage.sql.exec("DELETE FROM playback_sessions WHERE session_id = ?", String(oldest.session_id));
+    if (oldestIdle) {
+      this.ctx.storage.sql.exec("DELETE FROM playback_sessions WHERE session_id = ?", String(oldestIdle.session_id));
     }
 
     const count = Number(this.ctx.storage.sql.exec("SELECT COUNT(*) AS count FROM playback_sessions").toArray()[0]?.count || 0);
