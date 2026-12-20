@@ -1709,3 +1709,78 @@ describe("Phase 4 MTProto on-demand R2 cache", () => {
     expect(await readText(second)).toBe("abcdefghij");
   });
 });
+
+
+describe("Playback session guard", () => {
+  it("limits five active sessions per public IP and releases slots on end", async () => {
+    const ip = "198.51.100.210";
+    const sessions = [];
+    for (let index = 0; index < 5; index += 1) {
+      const listenerId = "device-" + String(index).padStart(16, "0");
+      const response = await request("/listener/start?kind=audio&messageId=" + (700 + index) + "&listenerId=" + listenerId, {
+        method: "POST",
+        headers: { "CF-Connecting-IP": ip, "User-Agent": "HJ test browser" },
+      });
+      expect(response.status).toBe(200);
+      const payload = await response.json();
+      expect(payload).toMatchObject({ ok: true, maxSessions: 5 });
+      sessions.push({ sessionId: payload.sessionId, listenerId });
+    }
+
+    const blocked = await request("/listener/start?kind=audio&messageId=799&listenerId=device-0000000000000006", {
+      method: "POST",
+      headers: { "CF-Connecting-IP": ip, "User-Agent": "HJ test browser" },
+    });
+    expect(blocked.status).toBe(429);
+    expect(blocked.headers.get("Retry-After")).toBe("60");
+    await expect(blocked.json()).resolves.toMatchObject({ error: "ACTIVE_SESSION_LIMIT", maxSessions: 5 });
+
+    const heartbeat = await request("/listener/heartbeat?kind=audio&messageId=700&sessionId=" + sessions[0].sessionId + "&listenerId=" + sessions[0].listenerId, {
+      method: "POST",
+      headers: { "CF-Connecting-IP": ip, "User-Agent": "HJ test browser" },
+    });
+    expect(heartbeat.status).toBe(200);
+
+    const ended = await request("/listener/end?kind=audio&messageId=700&sessionId=" + sessions[0].sessionId + "&listenerId=" + sessions[0].listenerId, {
+      method: "POST",
+      headers: { "CF-Connecting-IP": ip, "User-Agent": "HJ test browser" },
+    });
+    expect(ended.status).toBe(200);
+
+    const allowed = await request("/listener/start?kind=document&messageId=800&listenerId=device-0000000000000006", {
+      method: "POST",
+      headers: { "CF-Connecting-IP": ip, "User-Agent": "HJ test browser" },
+    });
+    expect(allowed.status).toBe(200);
+  });
+
+  it("applies the one-minute cooldown to the offending device only", async () => {
+    const ip = "198.51.100.211";
+    const listenerId = "device-abuse-00000001";
+    let last;
+    for (let index = 0; index < 5; index += 1) {
+      last = await request("/listener/start?kind=audio&messageId=900&listenerId=" + listenerId + "&ticket=invalid-ticket", {
+        method: "POST",
+        headers: { "CF-Connecting-IP": ip, "User-Agent": "HJ abuse test browser" },
+      });
+    }
+    expect(last.status).toBe(429);
+    expect(last.headers.get("Retry-After")).toBe("60");
+    await expect(last.json()).resolves.toMatchObject({ error: "DEVICE_COOLDOWN", retryAfter: 60 });
+
+    const otherDevice = await request("/listener/start?kind=audio&messageId=901&listenerId=device-clean-00000001", {
+      method: "POST",
+      headers: { "CF-Connecting-IP": ip, "User-Agent": "HJ clean test browser" },
+    });
+    expect(otherDevice.status).toBe(200);
+  });
+
+  it("requires the Cloudflare client IP rather than sharing an unknown-IP bucket", async () => {
+    const response = await request("/listener/start?kind=audio&messageId=902&listenerId=device-no-ip-00001", {
+      method: "POST",
+      headers: { "User-Agent": "HJ test browser" },
+    });
+    expect(response.status).toBe(503);
+    await expect(response.json()).resolves.toMatchObject({ error: "PLAYBACK_GUARD_UNAVAILABLE" });
+  });
+});
