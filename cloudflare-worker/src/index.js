@@ -3383,6 +3383,7 @@ async function streamSourcePinnedMediaDirect(request, env, kind, messageId, sour
 
     let skipRemaining = range.start - alignedOffset;
     let remaining = range.length;
+    let streamCancelled = false;
     const body = new ReadableStream({
       async pull(controller) {
         try {
@@ -3428,6 +3429,13 @@ async function streamSourcePinnedMediaDirect(request, env, kind, messageId, sour
           await releaseClient();
           controller.close();
         } catch (error) {
+          // A browser may cancel a media request while pull() is awaiting MTProto.
+          // In that case enqueue() can reject with "Unable to enqueue"; this is
+          // a downstream cancellation, not a Telegram source failure.
+          if (streamCancelled) {
+            await releaseClient();
+            return;
+          }
           logFailure("mtproto_direct_stream_failed", error, {
             requestId,
             playbackTraceId,
@@ -3442,6 +3450,7 @@ async function streamSourcePinnedMediaDirect(request, env, kind, messageId, sour
         }
       },
       async cancel() {
+        streamCancelled = true;
         try { await iterator.return?.(); } catch {}
         await releaseClient();
       },
