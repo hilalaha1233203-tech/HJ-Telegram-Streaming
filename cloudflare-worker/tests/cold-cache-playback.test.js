@@ -105,6 +105,56 @@ describe("MTProto cold-cache playback", () => {
     expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
   });
 
+
+
+  it("treats an in-flight MTProto pull cancelled by the media client as cancellation", async () => {
+    const messageId = 910006;
+    let resolveNext;
+    const nextResult = new Promise((resolve) => { resolveNext = resolve; });
+    const iterator = {
+      next: vi.fn(() => nextResult),
+      return: vi.fn(async () => ({ done: true, value: undefined })),
+    };
+    const resolver = vi.fn(async () => ({
+      message: {
+        id: messageId,
+        file: { size: 8 },
+        media: {
+          document: {
+            id: "987654321",
+            size: 8,
+            mimeType: "audio/mpeg",
+            attributes: [{ className: "DocumentAttributeAudio" }],
+          },
+        },
+      },
+      client: {
+        iterDownload: vi.fn(async () => ({ [Symbol.asyncIterator]: () => iterator })),
+      },
+      ownsClient: false,
+    }));
+
+    const response = await serveMtprotoMediaFromR2(
+      makeRequest(messageId),
+      env,
+      "audio",
+      messageId,
+      SOURCE_PEER_ID,
+      makePolicyRow(),
+      ORIGIN,
+      resolver,
+    );
+    const reader = response.body.getReader();
+    const pendingRead = reader.read();
+    await vi.waitFor(() => expect(iterator.next).toHaveBeenCalledTimes(1));
+
+    await reader.cancel("media element replaced the request");
+    resolveNext({ done: false, value: Uint8Array.from([11, 22, 33, 44]) });
+    await pendingRead;
+
+    expect(iterator.return).toHaveBeenCalledTimes(1);
+  });
+
   it("rejects a Telegram message ID mismatch before starting media download", async () => {
     const messageId = 910002;
     const { resolver, iterDownload } = makeResolver({ messageId, actualMessageId: messageId + 1 });
