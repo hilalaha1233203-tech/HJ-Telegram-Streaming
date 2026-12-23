@@ -3257,6 +3257,8 @@ async function streamSourcePinnedMediaDirect(request, env, kind, messageId, sour
       sourcePeerId,
       sourceAccessHash,
       messageId,
+      requestId,
+      playbackTraceId,
     });
   } catch (error) {
     logFailure("mtproto_direct_source_lookup_failed", error, { requestId, playbackTraceId, kind, messageId, sourcePeerId });
