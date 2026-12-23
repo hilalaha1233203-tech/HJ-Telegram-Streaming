@@ -6,6 +6,17 @@ import {
   normalizeTelegramScanMessage,
 } from "./telegram-scan.js";
 
+function logMtprotoEvent(event, fields = {}) {
+  try {
+    console.log(JSON.stringify({
+      service: "hj-telegram-streaming",
+      event,
+      at: new Date().toISOString(),
+      ...fields,
+    }));
+  } catch {}
+}
+
 function envValue(env, ...names) {
   for (const name of names) {
     const value = String(env?.[name] ?? "").trim();
@@ -38,7 +49,8 @@ export async function getAuthorizedMtprotoClient(
   env,
   clientFactory = (session, apiId, apiHash, options) =>
     new TelegramClient(session, apiId, apiHash, options),
-  sessionFactory = (session) => new sessions.StringSession(session)
+  sessionFactory = (session) => new sessions.StringSession(session),
+  diagnosticContext = {}
 ) {
   const config = getTelegramConfig(env);
   const client = clientFactory(
@@ -52,15 +64,41 @@ export async function getAuthorizedMtprotoClient(
       timeout: 15000,
     }
   );
+  const context = {
+    operation: "source-message",
+    requestId: diagnosticContext.requestId || null,
+    playbackTraceId: diagnosticContext.playbackTraceId || null,
+    messageId: diagnosticContext.messageId || null,
+    sourcePeerId: diagnosticContext.sourcePeerId || null,
+  };
+  let phase = "connect";
+  let phaseStartedAt = Date.now();
+  logMtprotoEvent("mtproto_client_phase_started", { ...context, phase });
   try {
     await client.connect();
-    if (!(await client.isUserAuthorized())) {
+    logMtprotoEvent("mtproto_client_phase_completed", {
+      ...context, phase, durationMs: Date.now() - phaseStartedAt,
+    });
+    phase = "authorization";
+    phaseStartedAt = Date.now();
+    logMtprotoEvent("mtproto_client_phase_started", { ...context, phase });
+    const authorized = await client.isUserAuthorized();
+    logMtprotoEvent("mtproto_client_phase_completed", {
+      ...context, phase, durationMs: Date.now() - phaseStartedAt, authorized: Boolean(authorized),
+    });
+    if (!authorized) {
       const error = new Error("The configured MTProto session is not authorized.");
       error.code = "MTPROTO_SESSION_NOT_AUTHORIZED";
       throw error;
     }
     return client;
   } catch (error) {
+    logMtprotoEvent("mtproto_client_phase_failed", {
+      ...context,
+      phase,
+      durationMs: Date.now() - phaseStartedAt,
+      errorCode: String(error?.code || "MTPROTO_CLIENT_PHASE_FAILED").slice(0, 80),
+    });
     await disconnectMtprotoClient(client);
     throw error;
   }
@@ -191,26 +229,66 @@ export function resetMtprotoClientForTests() {
 
 
 
-export async function resolveTelegramSourceMessage({ env, sourcePeerId, sourceAccessHash, messageId, clientOverride, clientFactory, sessionFactory } = {}) {
+export async function resolveTelegramSourceMessage({
+  env,
+  sourcePeerId,
+  sourceAccessHash,
+  messageId,
+  clientOverride,
+  clientFactory,
+  sessionFactory,
+  requestId = "",
+  playbackTraceId = "",
+} = {}) {
   const peerId = normalizeTelegramPeerId(sourcePeerId);
   const accessHash = String(sourceAccessHash || "").trim();
   const id = Number(messageId);
-  if (!peerId || !/^-?\d+$/.test(accessHash) || accessHash === "0" || !Number.isSafeInteger(id) || id <= 0) {
+  if (!peerId || !/^-?\\d+$/.test(accessHash) || accessHash === "0" || !Number.isSafeInteger(id) || id <= 0) {
     const error = new Error("Invalid Telegram source peer, access hash or message ID.");
     error.code = "INVALID_TELEGRAM_SOURCE_IDENTITY";
     throw error;
   }
   const ownsClient = !clientOverride;
-  const client = clientOverride || await getAuthorizedMtprotoClient(env, clientFactory, sessionFactory);
+  const context = {
+    operation: "source-message",
+    requestId: requestId || null,
+    playbackTraceId: playbackTraceId || null,
+    messageId: id,
+    sourcePeerId: peerId,
+  };
+  const client = clientOverride || await getAuthorizedMtprotoClient(
+    env,
+    clientFactory,
+    sessionFactory,
+    context
+  );
   try {
     const rawChannelId = BigInt(peerId.slice(4));
     const inputPeer = new Api.InputPeerChannel({
       channelId: rawChannelId,
       accessHash: BigInt(accessHash),
     });
-    const messages = await client.getMessages(inputPeer, { ids: [id] });
+    const lookupStartedAt = Date.now();
+    logMtprotoEvent("mtproto_source_message_fetch_started", context);
+    let messages;
+    try {
+      messages = await client.getMessages(inputPeer, { ids: [id] });
+    } catch (error) {
+      logMtprotoEvent("mtproto_source_message_fetch_failed", {
+        ...context,
+        durationMs: Date.now() - lookupStartedAt,
+        errorCode: String(error?.code || "TELEGRAM_SOURCE_MESSAGE_FETCH_FAILED").slice(0, 80),
+      });
+      throw error;
+    }
     const candidate = Array.isArray(messages) ? messages[0] : null;
     const message = candidate && Number(candidate.id) === id && candidate.file ? candidate : null;
+    logMtprotoEvent("mtproto_source_message_fetch_completed", {
+      ...context,
+      durationMs: Date.now() - lookupStartedAt,
+      found: Boolean(message),
+      hasFile: Boolean(candidate?.file),
+    });
     return { client, entity: inputPeer, message, ownsClient };
   } catch (error) {
     if (ownsClient) await disconnectMtprotoClient(client);
