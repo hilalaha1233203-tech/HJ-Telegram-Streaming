@@ -79,6 +79,8 @@ describe("MTProto cold-cache playback", () => {
       sourcePeerId: SOURCE_PEER_ID,
       sourceAccessHash: row.telegram_source_access_hash,
       messageId,
+      requestId: response.headers.get("X-HJ-Request-ID"),
+      playbackTraceId: null,
     }));
     expect(iterDownload).toHaveBeenCalledTimes(1);
     expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
@@ -102,6 +104,10 @@ describe("MTProto cold-cache playback", () => {
     expect(response.status).toBe(206);
     expect(response.headers.get("X-HJ-Playback-Trace-ID")).toBe(traceId);
     expect(response.headers.get("Access-Control-Expose-Headers")).toContain("X-HJ-Playback-Trace-ID");
+    expect(resolver).toHaveBeenCalledWith(expect.objectContaining({
+      requestId: response.headers.get("X-HJ-Request-ID"),
+      playbackTraceId: traceId,
+    }));
     expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
   });
 
