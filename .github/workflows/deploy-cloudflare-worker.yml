@@ -15,6 +15,11 @@ on:
         required: true
         type: boolean
         default: false
+      run_production_smoke:
+        description: "Run bounded live MTProto byte-range requests against the Production Worker (may incur Telegram egress)"
+        required: true
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -45,6 +50,10 @@ jobs:
 
       - name: Worker integration tests
         run: npm test
+
+      - name: Production playback smoke (manual, bounded MTProto byte ranges)
+        if: github.event_name == 'workflow_dispatch' && inputs.run_production_smoke == true
+        run: node scripts/live-playback-smoke.mjs
 
       - name: Prepare temporary lockfile for dependency audit
         run: npm install --package-lock-only --ignore-scripts
