@@ -161,6 +161,82 @@ describe("MTProto cold-cache playback", () => {
     expect(iterator.return).toHaveBeenCalledTimes(1);
   });
 
+  it("aligns non-zero byte ranges to the MTProto chunk boundary and returns the exact requested bytes", async () => {
+    const messageId = 910008;
+    const rangeStart = 1024 * 1024 + 2;
+    const fileSize = rangeStart + 4;
+    const iteratorBytes = Uint8Array.from([1, 2, 3, 4, 5, 6, 7, 8]);
+    const iterDownload = vi.fn(async () => (async function* () {
+      yield iteratorBytes;
+    })());
+    const resolver = vi.fn(async () => ({
+      message: {
+        id: messageId,
+        file: { size: fileSize },
+        media: {
+          document: {
+            id: "987654321",
+            size: fileSize,
+            mimeType: "audio/mpeg",
+            attributes: [{ className: "DocumentAttributeAudio" }],
+          },
+        },
+      },
+      client: { iterDownload },
+      ownsClient: false,
+    }));
+    const row = makePolicyRow({ telegram_source_file_size: fileSize });
+
+    const response = await serveMtprotoMediaFromR2(
+      makeRequest(messageId, "bytes=" + rangeStart + "-" + (rangeStart + 3)),
+      env,
+      "audio",
+      messageId,
+      SOURCE_PEER_ID,
+      row,
+      ORIGIN,
+      resolver,
+    );
+
+    expect(response.status).toBe(206);
+    expect(response.headers.get("Content-Range")).toBe(
+      "bytes " + rangeStart + "-" + (rangeStart + 3) + "/" + fileSize,
+    );
+    expect(iterDownload).toHaveBeenCalledWith(
+      expect.anything(),
+      { offset: 1024 * 1024 },
+    );
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(
+      Uint8Array.from([3, 4, 5, 6]),
+    );
+  });
+
+  it("fails a direct MTProto range when Telegram ends before all requested bytes arrive", async () => {
+    const messageId = 910007;
+    const { resolver, iterDownload } = makeResolver({ messageId });
+    iterDownload.mockImplementation(async () => (async function* () {
+      yield Uint8Array.from([11, 22, 33, 44]);
+    })());
+
+    const response = await serveMtprotoMediaFromR2(
+      makeRequest(messageId, "bytes=0-7"),
+      env,
+      "audio",
+      messageId,
+      SOURCE_PEER_ID,
+      makePolicyRow(),
+      ORIGIN,
+      resolver,
+    );
+
+    expect(response.status).toBe(206);
+    const reader = response.body.getReader();
+    const first = await reader.read();
+    expect(first.done).toBe(false);
+    expect(first.value).toEqual(Uint8Array.from([11, 22, 33, 44]));
+    await expect(reader.read()).rejects.toThrow("Telegram source ended before the requested media range was complete.");
+  });
+
   it("rejects a Telegram message ID mismatch before starting media download", async () => {
     const messageId = 910002;
     const { resolver, iterDownload } = makeResolver({ messageId, actualMessageId: messageId + 1 });
