@@ -161,6 +161,32 @@ describe("MTProto cold-cache playback", () => {
     expect(iterator.return).toHaveBeenCalledTimes(1);
   });
 
+  it("fails a direct MTProto range when Telegram ends before all requested bytes arrive", async () => {
+    const messageId = 910007;
+    const { resolver, iterDownload } = makeResolver({ messageId });
+    iterDownload.mockImplementation(async () => (async function* () {
+      yield Uint8Array.from([11, 22, 33, 44]);
+    })());
+
+    const response = await serveMtprotoMediaFromR2(
+      makeRequest(messageId, "bytes=0-7"),
+      env,
+      "audio",
+      messageId,
+      SOURCE_PEER_ID,
+      makePolicyRow(),
+      ORIGIN,
+      resolver,
+    );
+
+    expect(response.status).toBe(206);
+    const reader = response.body.getReader();
+    const first = await reader.read();
+    expect(first.done).toBe(false);
+    expect(first.value).toEqual(Uint8Array.from([11, 22, 33, 44]));
+    await expect(reader.read()).rejects.toThrow("Telegram source ended before the requested media range was complete.");
+  });
+
   it("rejects a Telegram message ID mismatch before starting media download", async () => {
     const messageId = 910002;
     const { resolver, iterDownload } = makeResolver({ messageId, actualMessageId: messageId + 1 });
