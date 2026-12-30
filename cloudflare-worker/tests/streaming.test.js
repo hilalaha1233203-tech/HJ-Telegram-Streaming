@@ -1768,6 +1768,43 @@ describe("Phase 4 MTProto on-demand R2 cache", () => {
     expect(resolver).not.toHaveBeenCalled();
   });
 
+  it("aligns large-offset MTProto range reads and returns the exact requested bytes", async () => {
+    const alignment = 1024 * 1024;
+    const rangeStart = alignment + 137;
+    const rangeLength = 4096;
+    const rangeEnd = rangeStart + rangeLength - 1;
+    const bytes = new Uint8Array((3 * alignment) + 8192);
+    for (let index = 0; index < bytes.length; index += 1) bytes[index] = index % 251;
+
+    const fake = resolverFor(bytes, {
+      messageId: 911,
+      documentSize: bytes.byteLength,
+      fileSize: bytes.byteLength,
+    });
+    fake.client.iterDownload = vi.fn(async function* (_message, options) {
+      expect(options).toEqual({ offset: alignment });
+      yield bytes.subarray(alignment, alignment + 2048);
+      yield bytes.subarray(alignment + 2048, alignment + 6144);
+    });
+
+    const response = await serve(911, policy(911, {
+      telegram_source_file_size: bytes.byteLength,
+    }), fake.resolver, {
+      headers: { Range: "bytes=" + rangeStart + "-" + rangeEnd },
+    });
+
+    expect(response.status).toBe(206);
+    expect(response.headers.get("Content-Range")).toBe(
+      "bytes " + rangeStart + "-" + rangeEnd + "/" + bytes.byteLength,
+    );
+    expect(response.headers.get("Content-Length")).toBe(String(rangeLength));
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(
+      bytes.subarray(rangeStart, rangeEnd + 1),
+    );
+    expect(fake.client.iterDownload).toHaveBeenCalledTimes(1);
+    expect(fake.client.disconnect).toHaveBeenCalledTimes(1);
+  });
+
   it("does not publish an R2 object when MTProto download startup fails", async () => {
     const bytes = new TextEncoder().encode("abcdefghij");
     const fake = resolverFor(bytes, { messageId: 905 });
