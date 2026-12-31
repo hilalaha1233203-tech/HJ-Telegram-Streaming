@@ -1033,6 +1033,38 @@ describe("Phase 3 channel-pinned playback guard", () => {
     }
   });
 
+  it("correlates a rejected media-ticket route response with its structured log", async () => {
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const response = await request("/media-ticket/audio/message/101?source_peer_id=invalid", {
+        headers: { Origin: ORIGIN },
+      });
+
+      expect(response.status).toBe(400);
+      await expect(response.json()).resolves.toMatchObject({
+        error: "INVALID_TELEGRAM_SOURCE_PEER_ID",
+      });
+      const requestId = response.headers.get("X-HJ-Request-ID");
+      expect(requestId).toMatch(/^[0-9a-f-]{36}$/i);
+      expect(response.headers.get("Server-Timing")).toContain(requestId);
+
+      const matchingLog = logSpy.mock.calls
+        .map(([line]) => {
+          try { return JSON.parse(line); } catch { return null; }
+        })
+        .find((entry) => entry?.event === "media_ticket_response" && entry.requestId === requestId);
+      expect(matchingLog).toMatchObject({
+        event: "media_ticket_response",
+        requestId,
+        kind: "audio",
+        messageId: 101,
+        status: 400,
+      });
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
   it("preserves ticket expiry, user binding, user-agent binding and protected access", async () => {
     state.media.get("audio:101").policy.access_type = "premium";
 
