@@ -9,6 +9,7 @@ import worker, {
   persistPrivateTelegramSourceMappings,
   sanitizeTelegramScanMessages,
   mediaHeadersByKind,
+  applyRequestCorrelationHeaders,
 } from "../src/index.js";
 
 const MB = 1024 * 1024;
@@ -599,6 +600,21 @@ describe("Private Telegram scan mapping persistence", () => {
     expect(safe).toHaveLength(1);
     expect(safe[0]).not.toHaveProperty("sourceAccessHash");
     expect(safe[0]).toMatchObject({ messageId: 501, sourcePeerId: "-100123456" });
+  });
+});
+
+describe("Request correlation headers", () => {
+  it("exposes a request ID and Server-Timing for media-ticket responses", () => {
+    const headers = new Headers({
+      "Access-Control-Expose-Headers": "Content-Type, ETag",
+    });
+    applyRequestCorrelationHeaders(headers, "req-ticket-123", ORIGIN);
+    expect(headers.get("X-HJ-Request-ID")).toBe("req-ticket-123");
+    expect(headers.get("Server-Timing")).toBe('hj;desc="req-ticket-123"');
+    expect(headers.get("Timing-Allow-Origin")).toBe(ORIGIN);
+    expect(headers.get("Access-Control-Expose-Headers")).toContain("X-HJ-Request-ID");
+    expect(headers.get("Access-Control-Expose-Headers")).toContain("Server-Timing");
+    expect(headers.get("Access-Control-Expose-Headers")).toContain("ETag");
   });
 });
 

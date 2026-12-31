@@ -1576,6 +1576,20 @@ function applyCors(headers, origin, env) {
   headers.set("Cross-Origin-Resource-Policy", "cross-origin");
 }
 
+function applyRequestCorrelationHeaders(headers, requestId, origin) {
+  if (!requestId) return headers;
+  headers.set("X-HJ-Request-ID", requestId);
+  headers.set("Server-Timing", 'hj;desc="' + requestId + '"');
+  headers.set("Timing-Allow-Origin", origin || "*");
+  const exposed = String(headers.get("Access-Control-Expose-Headers") || "")
+    .split(",").map((value) => value.trim()).filter(Boolean);
+  for (const name of ["X-HJ-Request-ID", "Server-Timing"]) {
+    if (!exposed.some((value) => value.toLowerCase() === name.toLowerCase())) exposed.push(name);
+  }
+  headers.set("Access-Control-Expose-Headers", exposed.join(", "));
+  return headers;
+}
+
 function getPlaybackTraceId(request) {
   try {
     const value = String(new URL(request.url).searchParams.get("hj_trace_id") || "").trim();
@@ -1777,15 +1791,7 @@ function mediaHeadersByKind({
 
   applyCors(headers, origin, env);
   if (source === "r2-cache" && requestId) {
-    headers.set("X-HJ-Request-ID", requestId);
-    headers.set("Server-Timing", 'hj;desc="' + requestId + '"');
-    headers.set("Timing-Allow-Origin", origin || "*");
-    const exposed = String(headers.get("Access-Control-Expose-Headers") || "")
-      .split(",").map((value) => value.trim()).filter(Boolean);
-    for (const name of ["X-HJ-Request-ID", "Server-Timing"]) {
-      if (!exposed.some((value) => value.toLowerCase() === name.toLowerCase())) exposed.push(name);
-    }
-    headers.set("Access-Control-Expose-Headers", exposed.join(", "));
+    applyRequestCorrelationHeaders(headers, requestId, origin);
     applyPlaybackTraceHeaders(headers, playbackTraceId);
     logEvent("r2_media_response", {
       requestId,
@@ -3831,6 +3837,19 @@ async function handleMediaTicket(
   env
 ) {
   const url = new URL(request.url);
+  const origin = request.headers.get("origin") || "";
+  const requestId = crypto.randomUUID();
+  const ticketResponse = (payload, status) => {
+    const response = jsonResponse(payload, status, origin, env);
+    applyRequestCorrelationHeaders(response.headers, requestId, origin);
+    logEvent("media_ticket_response", {
+      requestId,
+      kind: CONTENT_TYPES.has(type) ? type : null,
+      messageId: messageId || null,
+      status: Number(status) || 500,
+    });
+    return response;
+  };
   const parts = url.pathname
     .split("/")
     .filter(Boolean);
@@ -3845,7 +3864,7 @@ async function handleMediaTicket(
   const sourcePeerId = String(url.searchParams.get("source_peer_id") || "").trim();
   const legacySource = String(url.searchParams.get("source") || "").trim();
   if (legacySource || (sourcePeerId && !/^-100\d+$/.test(sourcePeerId))) {
-    return jsonResponse({ error: "INVALID_TELEGRAM_SOURCE_PEER_ID" }, 400, request.headers.get("origin") || "", env);
+    return ticketResponse({ error: "INVALID_TELEGRAM_SOURCE_PEER_ID" }, 400);
   }
 
   if (
@@ -3886,12 +3905,7 @@ async function handleMediaTicket(
       !access.row ||
       !isProtectedPolicy(access.row)
     ) {
-      return jsonResponse(
-        { error: "Media is not protected" },
-        400,
-        request.headers.get("origin") || "",
-        env
-      );
+      return ticketResponse({ error: "Media is not protected" }, 400);
     }
 
     const userId = String(
@@ -3901,15 +3915,7 @@ async function handleMediaTicket(
     ).trim();
 
     if (!userId) {
-      return jsonResponse(
-        {
-          error:
-            "Login is required for premium/VIP media.",
-        },
-        401,
-        request.headers.get("origin") || "",
-        env
-      );
+      return ticketResponse({ error: "Login is required for premium/VIP media." }, 401);
     }
 
     const token =
@@ -3939,11 +3945,15 @@ async function handleMediaTicket(
         "application/json; charset=utf-8",
       "Cache-Control": "no-store",
     });
-    applyCors(
-      headers,
-      request.headers.get("origin") || "",
-      env
-    );
+    applyCors(headers, origin, env);
+    applyRequestCorrelationHeaders(headers, requestId, origin);
+
+    logEvent("media_ticket_response", {
+      requestId,
+      kind: type,
+      messageId,
+      status: 200,
+    });
 
     return new Response(
       JSON.stringify({
@@ -3960,17 +3970,8 @@ async function handleMediaTicket(
       }
     );
   } catch (error) {
-    logFailure(
-      "failure",
-      error,
-      { phase: "media-ticket" }
-    );
-    return jsonResponse(
-      { error: "MEDIA_TICKET_ERROR" },
-      503,
-      request.headers.get("origin") || "",
-      env
-    );
+    logFailure("failure", error, { phase: "media-ticket", requestId, kind: type, messageId });
+    return ticketResponse({ error: "MEDIA_TICKET_ERROR" }, 503);
   }
 }
 
@@ -5224,6 +5225,7 @@ export {
   createMediaTicket,
   verifyMediaTicket,
   mediaHeadersByKind,
+  applyRequestCorrelationHeaders,
 };
 
 export default {
