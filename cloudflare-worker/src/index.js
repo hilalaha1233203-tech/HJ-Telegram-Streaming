@@ -3406,20 +3406,40 @@ async function streamSourcePinnedMediaDirect(request, env, kind, messageId, sour
 
     let skipRemaining = range.start - alignedOffset;
     let remaining = range.length;
+    let sourceBytesRead = 0;
+    let responseBytesEnqueued = 0;
     let streamCancelled = false;
+    let streamPhase = "source_read";
+    const streamTelemetry = () => ({
+      requestId,
+      playbackTraceId,
+      kind,
+      messageId,
+      sourcePeerId,
+      rangeStart: range.start,
+      requestedBytes: range.length,
+      sourceBytesRead,
+      responseBytesEnqueued,
+      remainingBytes: remaining,
+    });
     const body = new ReadableStream({
       async pull(controller) {
         try {
           while (remaining > 0) {
+            streamPhase = "source_read";
             const next = await iterator.next();
             if (next.done) {
               const error = new Error("Telegram source ended before the requested media range was complete.");
-              logFailure("mtproto_direct_stream_failed", error, { requestId, playbackTraceId, kind, messageId, sourcePeerId, rangeStart: range.start, rangeLength: range.length });
+              logFailure("mtproto_direct_stream_failed", error, {
+                ...streamTelemetry(),
+                failureKind: "source_short_read",
+              });
               await releaseClient();
               controller.error(error);
               return;
             }
             let chunk = next.value instanceof Uint8Array ? next.value : new Uint8Array(next.value);
+            sourceBytesRead += chunk.byteLength;
             if (skipRemaining > 0) {
               if (chunk.byteLength <= skipRemaining) {
                 skipRemaining -= chunk.byteLength;
@@ -3430,19 +3450,16 @@ async function streamSourcePinnedMediaDirect(request, env, kind, messageId, sour
             }
             const take = Math.min(chunk.byteLength, remaining);
             if (take > 0) {
+              streamPhase = "downstream_enqueue";
               controller.enqueue(chunk.subarray(0, take));
+              responseBytesEnqueued += take;
               remaining -= take;
             }
             if (remaining === 0) {
               try { await iterator.return?.(); } catch {}
               logEvent("mtproto_direct_stream_completed", {
-                requestId,
-                playbackTraceId,
-                kind,
-                messageId,
-                sourcePeerId,
-                rangeStart: range.start,
-                rangeLength: range.length,
+                ...streamTelemetry(),
+                completion: "complete",
               });
               await releaseClient();
               controller.close();
@@ -3453,20 +3470,19 @@ async function streamSourcePinnedMediaDirect(request, env, kind, messageId, sour
           controller.close();
         } catch (error) {
           // A browser may cancel a media request while pull() is awaiting MTProto.
-          // In that case enqueue() can reject with "Unable to enqueue"; this is
-          // a downstream cancellation, not a Telegram source failure.
-          if (streamCancelled) {
+          // An enqueue failure is downstream cancellation/closure, not proof that
+          // Telegram failed to provide the requested source bytes.
+          if (streamCancelled || streamPhase === "downstream_enqueue") {
+            logEvent("mtproto_direct_stream_cancelled", {
+              ...streamTelemetry(),
+              cancellationReason: "downstream_cancelled",
+            });
             await releaseClient();
             return;
           }
           logFailure("mtproto_direct_stream_failed", error, {
-            requestId,
-            playbackTraceId,
-            kind,
-            messageId,
-            sourcePeerId,
-            rangeStart: range.start,
-            rangeLength: range.length,
+            ...streamTelemetry(),
+            failureKind: "source_read_failed",
           });
           await releaseClient();
           controller.error(error);
@@ -3474,6 +3490,10 @@ async function streamSourcePinnedMediaDirect(request, env, kind, messageId, sour
       },
       async cancel() {
         streamCancelled = true;
+        logEvent("mtproto_direct_stream_cancelled", {
+          ...streamTelemetry(),
+          cancellationReason: "consumer_cancelled",
+        });
         try { await iterator.return?.(); } catch {}
         await releaseClient();
       },
