@@ -998,6 +998,41 @@ describe("Phase 3 channel-pinned playback guard", () => {
     await expect(response.json()).resolves.toMatchObject({ error: "PLAYBACK_DEVICE_ID_REQUIRED" });
   });
 
+  it("correlates a successful media-ticket route response with its structured log", async () => {
+    state.media.get("audio:101").policy.access_type = "premium";
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const response = await request("/media-ticket/audio/message/101", {
+        headers: {
+          Origin: ORIGIN,
+          Authorization: "Bearer user-1",
+          "User-Agent": "HJ-Phone/1",
+        },
+      });
+
+      expect(response.status).toBe(200);
+      const requestId = response.headers.get("X-HJ-Request-ID");
+      expect(requestId).toMatch(/^[0-9a-f-]{36}$/i);
+      expect(response.headers.get("Server-Timing")).toContain(requestId);
+      expect(response.headers.get("Access-Control-Expose-Headers")).toContain("X-HJ-Request-ID");
+
+      const matchingLog = logSpy.mock.calls
+        .map(([line]) => {
+          try { return JSON.parse(line); } catch { return null; }
+        })
+        .find((entry) => entry?.event === "media_ticket_response" && entry.requestId === requestId);
+      expect(matchingLog).toMatchObject({
+        event: "media_ticket_response",
+        requestId,
+        kind: "audio",
+        messageId: 101,
+        status: 200,
+      });
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
   it("preserves ticket expiry, user binding, user-agent binding and protected access", async () => {
     state.media.get("audio:101").policy.access_type = "premium";
 
