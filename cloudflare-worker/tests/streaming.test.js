@@ -1840,6 +1840,59 @@ describe("Phase 4 MTProto on-demand R2 cache", () => {
     expect(fake.client.disconnect).toHaveBeenCalledTimes(1);
   });
 
+  it("records a bounded short-read diagnosis with requested and enqueued byte counts", async () => {
+    const bytes = new TextEncoder().encode("abcde");
+    const fake = resolverFor(bytes, {
+      messageId: 912,
+      documentSize: 10,
+      fileSize: 10,
+    });
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const response = await serve(912, policy(912), fake.resolver);
+      expect(response.status).toBe(200);
+      await expect(response.arrayBuffer()).rejects.toThrow(
+        "Telegram source ended before the requested media range was complete."
+      );
+      const events = logSpy.mock.calls.map(([value]) => JSON.parse(value));
+      const failure = events.find((event) => event.event === "mtproto_direct_stream_failed");
+      expect(failure).toMatchObject({
+        failureKind: "source_short_read",
+        requestedBytes: 10,
+        sourceBytesRead: 5,
+        responseBytesEnqueued: 5,
+        remainingBytes: 5,
+      });
+      expect(failure.requestId).toMatch(/^[0-9a-f-]{36}$/i);
+      expect(failure.playbackTraceId).toBeTruthy();
+      expect(fake.client.disconnect).toHaveBeenCalledTimes(1);
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
+  it("records downstream cancellation separately from a Telegram source failure", async () => {
+    const bytes = new TextEncoder().encode("abcdefghij");
+    const fake = resolverFor(bytes, { messageId: 913 });
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const response = await serve(913, policy(913), fake.resolver);
+      await response.body.cancel();
+      const events = logSpy.mock.calls.map(([value]) => JSON.parse(value));
+      const cancellation = events.find((event) => event.event === "mtproto_direct_stream_cancelled");
+      expect(cancellation).toMatchObject({
+        cancellationReason: "consumer_cancelled",
+        requestedBytes: 10,
+        remainingBytes: 10,
+      });
+      expect(cancellation.requestId).toMatch(/^[0-9a-f-]{36}$/i);
+      expect(fake.client.disconnect).toHaveBeenCalledTimes(1);
+      expect(events.some((event) => event.failureKind === "source_read_failed")).toBe(false);
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
   it("does not publish an R2 object when MTProto download startup fails", async () => {
     const bytes = new TextEncoder().encode("abcdefghij");
     const fake = resolverFor(bytes, { messageId: 905 });
