@@ -3873,12 +3873,7 @@ async function handleMediaTicket(
     parts[2] !== "message" ||
     !messageId
   ) {
-    return jsonResponse(
-      { error: "INVALID_MEDIA_TICKET_REQUEST" },
-      400,
-      request.headers.get("origin") || "",
-      env
-    );
+    return ticketResponse({ error: "INVALID_MEDIA_TICKET_REQUEST" }, 400);
   }
 
   try {
