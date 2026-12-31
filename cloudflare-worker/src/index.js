@@ -3409,6 +3409,7 @@ async function streamSourcePinnedMediaDirect(request, env, kind, messageId, sour
     let sourceBytesRead = 0;
     let responseBytesEnqueued = 0;
     let streamCancelled = false;
+    let cancellationLogged = false;
     let streamPhase = "source_read";
     const streamTelemetry = () => ({
       requestId,
@@ -3422,6 +3423,14 @@ async function streamSourcePinnedMediaDirect(request, env, kind, messageId, sour
       responseBytesEnqueued,
       remainingBytes: remaining,
     });
+    const logCancellation = (cancellationReason) => {
+      if (cancellationLogged) return;
+      cancellationLogged = true;
+      logEvent("mtproto_direct_stream_cancelled", {
+        ...streamTelemetry(),
+        cancellationReason,
+      });
+    };
     const body = new ReadableStream({
       async pull(controller) {
         try {
@@ -3434,6 +3443,7 @@ async function streamSourcePinnedMediaDirect(request, env, kind, messageId, sour
                 ...streamTelemetry(),
                 failureKind: "source_short_read",
               });
+              streamPhase = "cleanup";
               await releaseClient();
               controller.error(error);
               return;
@@ -3461,6 +3471,7 @@ async function streamSourcePinnedMediaDirect(request, env, kind, messageId, sour
                 ...streamTelemetry(),
                 completion: "complete",
               });
+              streamPhase = "cleanup";
               await releaseClient();
               controller.close();
             }
@@ -3473,16 +3484,13 @@ async function streamSourcePinnedMediaDirect(request, env, kind, messageId, sour
           // An enqueue failure is downstream cancellation/closure, not proof that
           // Telegram failed to provide the requested source bytes.
           if (streamCancelled || streamPhase === "downstream_enqueue") {
-            logEvent("mtproto_direct_stream_cancelled", {
-              ...streamTelemetry(),
-              cancellationReason: "downstream_cancelled",
-            });
+            logCancellation("downstream_cancelled");
             await releaseClient();
             return;
           }
           logFailure("mtproto_direct_stream_failed", error, {
             ...streamTelemetry(),
-            failureKind: "source_read_failed",
+            failureKind: streamPhase === "cleanup" ? "client_cleanup_failed" : "source_read_failed",
           });
           await releaseClient();
           controller.error(error);
@@ -3490,10 +3498,7 @@ async function streamSourcePinnedMediaDirect(request, env, kind, messageId, sour
       },
       async cancel() {
         streamCancelled = true;
-        logEvent("mtproto_direct_stream_cancelled", {
-          ...streamTelemetry(),
-          cancellationReason: "consumer_cancelled",
-        });
+        logCancellation("consumer_cancelled");
         try { await iterator.return?.(); } catch {}
         await releaseClient();
       },
