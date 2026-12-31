@@ -1874,15 +1874,25 @@ describe("Phase 4 MTProto on-demand R2 cache", () => {
   it("records downstream cancellation separately from a Telegram source failure", async () => {
     const bytes = new TextEncoder().encode("abcdefghij");
     const fake = resolverFor(bytes, { messageId: 913 });
+    let finishRead;
+    fake.client.iterDownload = vi.fn(async function* () {
+      await new Promise((resolve) => { finishRead = resolve; });
+      yield bytes;
+    });
     const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
     try {
       const response = await serve(913, policy(913), fake.resolver);
-      await response.body.cancel();
+      await Promise.resolve();
+      expect(finishRead).toBeTypeOf("function");
+      const cancelPromise = response.body.cancel();
+      finishRead();
+      await cancelPromise;
       const events = logSpy.mock.calls.map(([value]) => JSON.parse(value));
       const cancellation = events.find((event) => event.event === "mtproto_direct_stream_cancelled");
       expect(cancellation).toMatchObject({
         cancellationReason: "consumer_cancelled",
         requestedBytes: 10,
+        responseBytesEnqueued: 0,
         remainingBytes: 10,
       });
       expect(cancellation.requestId).toMatch(/^[0-9a-f-]{36}$/i);
