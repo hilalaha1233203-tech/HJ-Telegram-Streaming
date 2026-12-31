@@ -1632,6 +1632,13 @@ function mediaError(
   response.headers.set("X-HJ-Media-Error-Code", String(code || "MEDIA_ERROR").slice(0, 80));
   response.headers.set("Server-Timing", 'hj;desc="' + requestId + '"');
   response.headers.set("Timing-Allow-Origin", origin || "*");
+  // The response ID must also exist in Worker logs; otherwise the browser can
+  // report an ID that operators cannot use to find the failing request.
+  logEvent("media_error_response", {
+    requestId,
+    errorCode: String(code || "MEDIA_ERROR").slice(0, 80),
+    status: Number(status) || 500,
+  });
   const exposedHeaders = String(response.headers.get("Access-Control-Expose-Headers") || "")
     .split(",").map((value) => value.trim()).filter(Boolean);
   for (const name of ["X-HJ-Request-ID", "X-HJ-Media-Error-Code", "Server-Timing"]) {
