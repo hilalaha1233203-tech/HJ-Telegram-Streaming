@@ -601,6 +601,23 @@ describe("Private Telegram scan mapping persistence", () => {
   });
 });
 
+describe("Sanitized media error correlation", () => {
+  it("exposes a bounded request ID and error code on failed media responses", async () => {
+    const response = await request("/audio/message/not-a-number", {
+      headers: { Origin: ORIGIN },
+    });
+    expect(response.status).toBe(400);
+    await expect(response.json()).resolves.toMatchObject({ error: "INVALID_MESSAGE_ID" });
+    const requestId = response.headers.get("X-HJ-Request-ID");
+    expect(requestId).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(response.headers.get("X-HJ-Media-Error-Code")).toBe("INVALID_MESSAGE_ID");
+    expect(response.headers.get("Server-Timing")).toContain(requestId);
+    expect(response.headers.get("Access-Control-Expose-Headers")).toContain("X-HJ-Request-ID");
+    expect(response.headers.get("Access-Control-Expose-Headers")).toContain("X-HJ-Media-Error-Code");
+    expect(response.headers.get("Timing-Allow-Origin")).toBe(ORIGIN);
+  });
+});
+
 describe("Phase 3 Cloudflare streaming worker", () => {
 
 describe("Phase 3 admin channel scan contract", () => {
