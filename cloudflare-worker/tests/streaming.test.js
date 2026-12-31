@@ -1675,7 +1675,8 @@ describe("Phase 4 MTProto on-demand R2 cache", () => {
   }
 
   async function serve(messageId, row, resolver, init = {}) {
-    const request = new Request("https://worker.test/audio/message/" + messageId + "?source_peer_id=" + sourcePeerId, {
+    const traceQuery = init.traceId ? "&hj_trace_id=" + encodeURIComponent(init.traceId) : "";
+    const request = new Request("https://worker.test/audio/message/" + messageId + "?source_peer_id=" + sourcePeerId + traceQuery, {
       headers: { Origin: ORIGIN, ...(init.headers || {}) },
       method: init.method || "GET",
     });
@@ -1849,7 +1850,9 @@ describe("Phase 4 MTProto on-demand R2 cache", () => {
     });
     const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
     try {
-      const response = await serve(912, policy(912), fake.resolver);
+      const response = await serve(912, policy(912), fake.resolver, {
+        traceId: "trace_short_read_1234567890",
+      });
       expect(response.status).toBe(200);
       await expect(response.arrayBuffer()).rejects.toThrow(
         "Telegram source ended before the requested media range was complete."
