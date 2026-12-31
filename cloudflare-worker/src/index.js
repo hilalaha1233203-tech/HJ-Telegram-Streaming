@@ -1711,6 +1711,8 @@ function mediaHeadersByKind({
   chunked,
   origin,
   env,
+  requestId = source === "r2-cache" ? crypto.randomUUID() : null,
+  playbackTraceId = null,
 }) {
   const filename = String(
     indexed?.file_name ||
@@ -1774,6 +1776,29 @@ function mediaHeadersByKind({
   );
 
   applyCors(headers, origin, env);
+  if (source === "r2-cache" && requestId) {
+    headers.set("X-HJ-Request-ID", requestId);
+    headers.set("Server-Timing", 'hj;desc="' + requestId + '"');
+    headers.set("Timing-Allow-Origin", origin || "*");
+    const exposed = String(headers.get("Access-Control-Expose-Headers") || "")
+      .split(",").map((value) => value.trim()).filter(Boolean);
+    for (const name of ["X-HJ-Request-ID", "Server-Timing"]) {
+      if (!exposed.some((value) => value.toLowerCase() === name.toLowerCase())) exposed.push(name);
+    }
+    headers.set("Access-Control-Expose-Headers", exposed.join(", "));
+    applyPlaybackTraceHeaders(headers, playbackTraceId);
+    logEvent("r2_media_response", {
+      requestId,
+      playbackTraceId,
+      kind,
+      messageId: Number.isSafeInteger(Number(indexed?.telegram_message_id))
+        ? Number(indexed.telegram_message_id)
+        : null,
+      chunked: Boolean(chunked),
+      rangeStart: range.partial ? range.start : 0,
+      rangeLength: range.partial ? range.length : totalSize,
+    });
+  }
   return headers;
 }
 
@@ -2207,11 +2232,13 @@ async function r2ObjectResponse(
       range.partial ? range.length : totalSize,
   });
 
+  const requestId = source === "r2-cache" ? crypto.randomUUID() : null;
   const headers = mediaHeadersByKind({
     indexed: {
       file_name: filename,
       mime_type: object.httpMetadata?.contentType ||
         descriptor.mimeType,
+      telegram_message_id: descriptor.messageId,
     },
     kind: descriptor.kind,
     totalSize,
@@ -2226,9 +2253,9 @@ async function r2ObjectResponse(
     chunked,
     origin,
     env,
+    requestId,
+    playbackTraceId,
   });
-
-  applyPlaybackTraceHeaders(headers, playbackTraceId);
 
   const lruEnabled = isLruManagedR2Key(descriptor?.key) && Boolean(r2CacheLruCoordinator(env));
   const lease = await acquireR2StreamLease(env, descriptor, object.size || totalSize);
@@ -5196,6 +5223,7 @@ export {
   parseSingleRange,
   createMediaTicket,
   verifyMediaTicket,
+  mediaHeadersByKind,
 };
 
 export default {

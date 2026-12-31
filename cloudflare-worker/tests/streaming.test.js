@@ -8,6 +8,7 @@ import worker, {
   serveMtprotoMediaFromR2,
   persistPrivateTelegramSourceMappings,
   sanitizeTelegramScanMessages,
+  mediaHeadersByKind,
 } from "../src/index.js";
 
 const MB = 1024 * 1024;
@@ -598,6 +599,52 @@ describe("Private Telegram scan mapping persistence", () => {
     expect(safe).toHaveLength(1);
     expect(safe[0]).not.toHaveProperty("sourceAccessHash");
     expect(safe[0]).toMatchObject({ messageId: 501, sourcePeerId: "-100123456" });
+  });
+});
+
+describe("R2 media response correlation", () => {
+  it("exposes the same request ID in successful R2 response headers and structured logs", () => {
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const headers = mediaHeadersByKind({
+        indexed: {
+          telegram_message_id: 901,
+          file_name: "episode-901.m4a",
+          mime_type: "audio/mp4",
+        },
+        kind: "audio",
+        totalSize: 10,
+        range: { partial: true, start: 2, end: 4, length: 3 },
+        etag: '"r2-test"',
+        source: "r2-cache",
+        chunked: false,
+        origin: ORIGIN,
+        env,
+        playbackTraceId: "trace_901_abcdefgh",
+      });
+      const requestId = headers.get("X-HJ-Request-ID");
+      expect(requestId).toMatch(/^[0-9a-f-]{36}$/i);
+      expect(headers.get("Server-Timing")).toContain(requestId);
+      expect(headers.get("Timing-Allow-Origin")).toBe(ORIGIN);
+      expect(headers.get("X-HJ-Playback-Trace-ID")).toBe("trace_901_abcdefgh");
+      expect(headers.get("Access-Control-Expose-Headers")).toContain("X-HJ-Request-ID");
+      const matchingLog = logSpy.mock.calls
+        .map(([line]) => {
+          try { return JSON.parse(line); } catch { return null; }
+        })
+        .find((entry) => entry?.event === "r2_media_response" && entry.requestId === requestId);
+      expect(matchingLog).toMatchObject({
+        event: "r2_media_response",
+        requestId,
+        playbackTraceId: "trace_901_abcdefgh",
+        kind: "audio",
+        messageId: 901,
+        rangeStart: 2,
+        rangeLength: 3,
+      });
+    } finally {
+      logSpy.mockRestore();
+    }
   });
 });
 
