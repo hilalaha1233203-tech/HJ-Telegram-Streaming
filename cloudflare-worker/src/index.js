@@ -1619,12 +1619,26 @@ function mediaError(
   detail = "",
   hint = ""
 ) {
-  return jsonResponse(
+  const response = jsonResponse(
     errorPayload(code, detail, hint),
     status,
     origin,
     env
   );
+  // Keep failed media requests correlatable with Worker logs without exposing
+  // signed URLs, credentials, Telegram identifiers, or private mapping data.
+  const requestId = crypto.randomUUID();
+  response.headers.set("X-HJ-Request-ID", requestId);
+  response.headers.set("X-HJ-Media-Error-Code", String(code || "MEDIA_ERROR").slice(0, 80));
+  response.headers.set("Server-Timing", 'hj;desc="' + requestId + '"');
+  response.headers.set("Timing-Allow-Origin", origin || "*");
+  const exposedHeaders = String(response.headers.get("Access-Control-Expose-Headers") || "")
+    .split(",").map((value) => value.trim()).filter(Boolean);
+  for (const name of ["X-HJ-Request-ID", "X-HJ-Media-Error-Code", "Server-Timing"]) {
+    if (!exposedHeaders.some((value) => value.toLowerCase() === name.toLowerCase())) exposedHeaders.push(name);
+  }
+  response.headers.set("Access-Control-Expose-Headers", exposedHeaders.join(", "));
+  return response;
 }
 
 function mediaHeaders({
