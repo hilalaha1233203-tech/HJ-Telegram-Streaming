@@ -8,6 +8,8 @@ import worker, {
   serveMtprotoMediaFromR2,
   persistPrivateTelegramSourceMappings,
   sanitizeTelegramScanMessages,
+  mediaHeadersByKind,
+  applyRequestCorrelationHeaders,
 } from "../src/index.js";
 
 const MB = 1024 * 1024;
@@ -601,6 +603,67 @@ describe("Private Telegram scan mapping persistence", () => {
   });
 });
 
+describe("Request correlation headers", () => {
+  it("exposes a request ID and Server-Timing for media-ticket responses", () => {
+    const headers = new Headers({
+      "Access-Control-Expose-Headers": "Content-Type, ETag",
+    });
+    applyRequestCorrelationHeaders(headers, "req-ticket-123", ORIGIN);
+    expect(headers.get("X-HJ-Request-ID")).toBe("req-ticket-123");
+    expect(headers.get("Server-Timing")).toBe('hj;desc="req-ticket-123"');
+    expect(headers.get("Timing-Allow-Origin")).toBe(ORIGIN);
+    expect(headers.get("Access-Control-Expose-Headers")).toContain("X-HJ-Request-ID");
+    expect(headers.get("Access-Control-Expose-Headers")).toContain("Server-Timing");
+    expect(headers.get("Access-Control-Expose-Headers")).toContain("ETag");
+  });
+});
+
+describe("R2 media response correlation", () => {
+  it("exposes the same request ID in successful R2 response headers and structured logs", () => {
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const headers = mediaHeadersByKind({
+        indexed: {
+          telegram_message_id: 901,
+          file_name: "episode-901.m4a",
+          mime_type: "audio/mp4",
+        },
+        kind: "audio",
+        totalSize: 10,
+        range: { partial: true, start: 2, end: 4, length: 3 },
+        etag: '"r2-test"',
+        source: "r2-cache",
+        chunked: false,
+        origin: ORIGIN,
+        env,
+        playbackTraceId: "trace_901_abcdefgh",
+      });
+      const requestId = headers.get("X-HJ-Request-ID");
+      expect(requestId).toMatch(/^[0-9a-f-]{36}$/i);
+      expect(headers.get("Server-Timing")).toContain(requestId);
+      expect(headers.get("Timing-Allow-Origin")).toBe(ORIGIN);
+      expect(headers.get("X-HJ-Playback-Trace-ID")).toBe("trace_901_abcdefgh");
+      expect(headers.get("Access-Control-Expose-Headers")).toContain("X-HJ-Request-ID");
+      const matchingLog = logSpy.mock.calls
+        .map(([line]) => {
+          try { return JSON.parse(line); } catch { return null; }
+        })
+        .find((entry) => entry?.event === "r2_media_response" && entry.requestId === requestId);
+      expect(matchingLog).toMatchObject({
+        event: "r2_media_response",
+        requestId,
+        playbackTraceId: "trace_901_abcdefgh",
+        kind: "audio",
+        messageId: 901,
+        rangeStart: 2,
+        rangeLength: 3,
+      });
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+});
+
 describe("Sanitized media error correlation", () => {
   it("exposes and logs the same bounded request ID for failed media responses", async () => {
     const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
@@ -933,6 +996,73 @@ describe("Phase 3 channel-pinned playback guard", () => {
     });
     expect(response.status).toBe(400);
     await expect(response.json()).resolves.toMatchObject({ error: "PLAYBACK_DEVICE_ID_REQUIRED" });
+  });
+
+  it("correlates a successful media-ticket route response with its structured log", async () => {
+    state.media.get("audio:101").policy.access_type = "premium";
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const response = await request("/media-ticket/audio/message/101", {
+        headers: {
+          Origin: ORIGIN,
+          Authorization: "Bearer user-1",
+          "User-Agent": "HJ-Phone/1",
+        },
+      });
+
+      expect(response.status).toBe(200);
+      const requestId = response.headers.get("X-HJ-Request-ID");
+      expect(requestId).toMatch(/^[0-9a-f-]{36}$/i);
+      expect(response.headers.get("Server-Timing")).toContain(requestId);
+      expect(response.headers.get("Access-Control-Expose-Headers")).toContain("X-HJ-Request-ID");
+
+      const matchingLog = logSpy.mock.calls
+        .map(([line]) => {
+          try { return JSON.parse(line); } catch { return null; }
+        })
+        .find((entry) => entry?.event === "media_ticket_response" && entry.requestId === requestId);
+      expect(matchingLog).toMatchObject({
+        event: "media_ticket_response",
+        requestId,
+        kind: "audio",
+        messageId: 101,
+        status: 200,
+      });
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
+  it("correlates a rejected media-ticket route response with its structured log", async () => {
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const response = await request("/media-ticket/audio/message/101?source_peer_id=invalid", {
+        headers: { Origin: ORIGIN },
+      });
+
+      expect(response.status).toBe(400);
+      await expect(response.json()).resolves.toMatchObject({
+        error: "INVALID_TELEGRAM_SOURCE_PEER_ID",
+      });
+      const requestId = response.headers.get("X-HJ-Request-ID");
+      expect(requestId).toMatch(/^[0-9a-f-]{36}$/i);
+      expect(response.headers.get("Server-Timing")).toContain(requestId);
+
+      const matchingLog = logSpy.mock.calls
+        .map(([line]) => {
+          try { return JSON.parse(line); } catch { return null; }
+        })
+        .find((entry) => entry?.event === "media_ticket_response" && entry.requestId === requestId);
+      expect(matchingLog).toMatchObject({
+        event: "media_ticket_response",
+        requestId,
+        kind: "audio",
+        messageId: 101,
+        status: 400,
+      });
+    } finally {
+      logSpy.mockRestore();
+    }
   });
 
   it("preserves ticket expiry, user binding, user-agent binding and protected access", async () => {
